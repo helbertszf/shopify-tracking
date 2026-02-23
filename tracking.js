@@ -10,7 +10,7 @@
     }
     window.__KORA_TRACKER_INITIALIZED__ = true;
   } catch (_e) {
-    // se algo estranho acontecer, seguimos
+    // segue
   }
 
   // ============================================================
@@ -118,7 +118,7 @@
   // ============================================================
   // 3) Cookie helpers
   // ============================================================
-  function getCookie(name) {
+  function getCookieRaw(name) {
     try {
       var nameEq = name + "=";
       var parts = document.cookie.split(";");
@@ -133,6 +133,21 @@
       }
     } catch (_e) {}
     return null;
+  }
+
+  function safeDecodeURIComponent(value) {
+    if (!isNonEmptyString(value)) return value;
+    try {
+      return decodeURIComponent(value);
+    } catch (_e) {
+      return value;
+    }
+  }
+
+  function getCookie(name) {
+    var raw = getCookieRaw(name);
+    if (!isNonEmptyString(raw)) return null;
+    return safeDecodeURIComponent(raw);
   }
 
   function setCookie(name, value, days) {
@@ -228,19 +243,96 @@
   var sessionId = getOrCreateSessionId();
 
   // ============================================================
+  // 4.1) Shopify clientId (best-effort via cookies)
+  // ============================================================
+  var SHOPIFY_CLIENT_ID_CACHE_KEY = "__kora_shopify_client_id__";
+
+  function normalizeShopifyClientId(value) {
+    if (!isNonEmptyString(value)) return null;
+    var v = value.trim();
+    if (!v) return null;
+
+    // remove aspas se vier com quotes
+    if ((v.charAt(0) === '"' && v.charAt(v.length - 1) === '"') ||
+        (v.charAt(0) === "'" && v.charAt(v.length - 1) === "'")) {
+      v = v.substring(1, v.length - 1).trim();
+    }
+
+    if (!v) return null;
+
+    var lower = v.toLowerCase();
+    if (lower === "null" || lower === "undefined" || lower === "nan") return null;
+
+    return v;
+  }
+
+  function getShopifyClientIdFromCookies() {
+    // Ordem de tentativa (best-effort). O mais comum para identificação persistente é _shopify_y.
+    var candidates = [
+      "_shopify_y",
+      "_shopify_sa_p",
+      "_shopify_sa_t",
+      "_shopify_s"
+    ];
+
+    for (var i = 0; i < candidates.length; i++) {
+      var name = candidates[i];
+      var val = normalizeShopifyClientId(getCookie(name));
+      if (val) return val;
+    }
+    return null;
+  }
+
+  function getCachedShopifyClientId() {
+    try {
+      return normalizeShopifyClientId(sessionStorage.getItem(SHOPIFY_CLIENT_ID_CACHE_KEY));
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function setCachedShopifyClientId(value) {
+    try {
+      if (value) {
+        sessionStorage.setItem(SHOPIFY_CLIENT_ID_CACHE_KEY, value);
+      }
+    } catch (_e) {}
+  }
+
+  function getShopifyClientId() {
+    // cache em sessionStorage para não ficar lendo/parsing de cookies o tempo todo
+    var cached = getCachedShopifyClientId();
+    if (cached) return cached;
+
+    var fromCookie = getShopifyClientIdFromCookies();
+    if (fromCookie) {
+      setCachedShopifyClientId(fromCookie);
+      return fromCookie;
+    }
+
+    return null;
+  }
+
+  var shopifyClientId = getShopifyClientId();
+
+  // ============================================================
   // 5) Send to backend
   // ============================================================
   function buildBasePayload() {
     return {
       user_id: userId,
       session_id: sessionId,
+
+      // NOVO: shopify_client_id (best-effort)
+      shopify_client_id: shopifyClientId || null,
+
       provider: provider,
       source: source,
       shop_domain: shopDomain || null,
       page_type: pageType || null,
-      page_url: (typeof window !== "undefined" && window.location) ? window.location.href : null,
-      referrer: (typeof document !== "undefined") ? document.referrer : null,
-      user_agent: (typeof navigator !== "undefined") ? navigator.userAgent : null
+      page_url: typeof window !== "undefined" && window.location ? window.location.href : null,
+      referrer: typeof document !== "undefined" ? document.referrer : null,
+      user_agent: typeof navigator !== "undefined" ? navigator.userAgent : null
     };
   }
 
@@ -254,6 +346,15 @@
 
   function sendEvent(actionType, extraData) {
     if (!eventsUrl) return;
+
+    // atualiza o clientId antes de cada envio (se o cookie aparecer depois)
+    // sem isso, em alguns cenários ele poderia ser null na primeira página.
+    try {
+      var latestClientId = getShopifyClientId();
+      if (latestClientId && latestClientId !== shopifyClientId) {
+        shopifyClientId = latestClientId;
+      }
+    } catch (_e) {}
 
     var payload = buildBasePayload();
     payload.action_type = actionType;
@@ -321,7 +422,7 @@
       try {
         fetch("/cart.js", {
           method: "GET",
-          headers: { "Accept": "application/json" },
+          headers: { Accept: "application/json" },
           credentials: "same-origin"
         })
           .then(function (r) {
@@ -347,9 +448,6 @@
     if (value === null || value === undefined) return null;
     var num = Number(value);
     if (!Number.isFinite(num)) return null;
-
-    // Shopify normalmente devolve centavos em alguns endpoints (cart.js: total_price em centavos)
-    // Aqui não convertemos automaticamente, porque depende do campo.
     return num;
   }
 
@@ -412,12 +510,10 @@
       if (window.ShopifyAnalytics && window.ShopifyAnalytics.meta) {
         var meta = window.ShopifyAnalytics.meta;
 
-        // Alguns temas expõem meta.product
         if (meta.product) {
           return meta.product;
         }
 
-        // Alguns temas expõem meta.page com productId
         if (meta.page && meta.page.pageType === "product" && meta.page.resourceId) {
           return {
             id: String(meta.page.resourceId)
@@ -442,7 +538,6 @@
           continue;
         }
 
-        // Pode ser array, @graph, objeto
         var candidates = [];
 
         if (Array.isArray(json)) {
@@ -472,14 +567,6 @@
   function normalizeProductObject(productObj) {
     if (!productObj || typeof productObj !== "object") return null;
 
-    // Prioridades:
-    // - SKU / variant sku se existir
-    // - id / product_id / productId
-    // - nome / title
-    // - preço (quando possível)
-    // - categoria/type
-    // - variant_id se existir
-
     var id = null;
     var sku = null;
     var name = null;
@@ -488,7 +575,6 @@
     var variantId = null;
     var brand = null;
 
-    // Config/product custom
     if (productObj.id !== undefined && productObj.id !== null) {
       id = String(productObj.id);
     }
@@ -523,7 +609,6 @@
       variantId = String(productObj.variantId);
     }
 
-    // JSON-LD Product
     if (!name && isNonEmptyString(productObj.name)) {
       name = productObj.name.trim();
     }
@@ -532,7 +617,6 @@
       if (productObj.brand.name) brand = productObj.brand.name;
     }
 
-    // Preço: JSON-LD offers
     if (price === null) {
       if (productObj.price !== undefined && productObj.price !== null) {
         price = toNumber(productObj.price);
@@ -549,7 +633,6 @@
       }
     }
 
-    // Fallback com OG tags
     if (!name) {
       name = getMetaContent('meta[property="og:title"]');
     }
@@ -579,7 +662,7 @@
       var pt = pageType;
       if (pt && String(pt).toLowerCase() === "product") return true;
 
-      var path = (window.location && window.location.pathname) ? window.location.pathname : "";
+      var path = window.location && window.location.pathname ? window.location.pathname : "";
       if (typeof path === "string" && path.indexOf("/products/") !== -1) return true;
     } catch (_e) {}
     return false;
@@ -588,8 +671,7 @@
   function sendProductViewIfPossible() {
     if (!isLikelyProductPage()) return;
 
-    // chave por URL para não duplicar dentro da sessão
-    var key = "__kora_pv__" + String((window.location && window.location.href) ? window.location.href : "");
+    var key = "__kora_pv__" + String(window.location && window.location.href ? window.location.href : "");
     if (getSessionFlag(key) === "1") return;
 
     var rawProduct = tryGetProductFromConfig();
@@ -598,10 +680,7 @@
 
     var normalized = normalizeProductObject(rawProduct);
 
-    // se não conseguir nada, não envia
     if (!normalized) return;
-
-    // precisa ter pelo menos ID ou nome
     if (!normalized.product_id && !normalized.product_name) return;
 
     sendEvent("product_view", normalized);
@@ -616,7 +695,6 @@
       return;
     }
 
-    // opcional: enriquecer com carrinho (sem travar)
     fetchCartJson(2000).then(function (cartJson) {
       var cartInfo = normalizeCartForEvent(cartJson);
       sendEvent("site_visit", {
@@ -632,7 +710,7 @@
   // ============================================================
   function isCartPage() {
     try {
-      var path = (window.location && window.location.pathname) ? window.location.pathname : "";
+      var path = window.location && window.location.pathname ? window.location.pathname : "";
       if (!path) return false;
       return path === "/cart" || path.indexOf("/cart") === 0;
     } catch (_e) {}
@@ -666,7 +744,6 @@
 
   function attachBeginCheckoutListeners() {
     try {
-      // clique em links/botões típicos
       document.addEventListener(
         "click",
         function (ev) {
@@ -675,7 +752,9 @@
             if (!target) return;
 
             var el = target.closest
-              ? target.closest('a[href*="/checkout"], button[name="checkout"], input[name="checkout"], button[type="submit"][name="checkout"], [data-checkout]')
+              ? target.closest(
+                  'a[href*="/checkout"], button[name="checkout"], input[name="checkout"], button[type="submit"][name="checkout"], [data-checkout]'
+                )
               : null;
 
             if (!el) return;
@@ -686,7 +765,6 @@
         true
       );
 
-      // submit de forms que vão para checkout
       document.addEventListener(
         "submit",
         function (ev) {
@@ -707,7 +785,6 @@
         true
       );
 
-      // detecção por navegação para /checkout
       try {
         var originalAssign = window.location.assign;
         window.location.assign = function (url) {
@@ -740,9 +817,6 @@
   // 12) add_to_cart (fetch + XHR)
   // ============================================================
   function normalizeAddToCartResponseToItems(json) {
-    // /cart/add.js pode responder:
-    // - item (objeto)
-    // - { items: [...] }
     if (!json) return [];
 
     if (Array.isArray(json)) return json;
@@ -767,7 +841,6 @@
     if (!Number.isFinite(quantity)) quantity = null;
 
     var price = null;
-    // /cart/add.js geralmente devolve price em centavos
     if (item.price !== undefined && item.price !== null) {
       var priceCents = Number(item.price);
       if (Number.isFinite(priceCents)) {
@@ -807,7 +880,6 @@
         return originalFetch.apply(this, args).then(function (response) {
           try {
             if (url.indexOf("/cart/add") !== -1) {
-              // resposta JSON; clonar para não consumir o body original
               var clone = response.clone();
               clone
                 .json()
@@ -817,9 +889,7 @@
                     sendAddToCartFromItem(items[i]);
                   }
                 })
-                .catch(function () {
-                  // ignorar
-                });
+                .catch(function () {});
             }
 
             if (url.indexOf("/checkout") !== -1) {
@@ -860,7 +930,6 @@
             if (!requestUrl) return;
 
             if (requestUrl.indexOf("/cart/add") !== -1) {
-              // tenta parsear resposta JSON
               var text = xhr.responseText;
               if (!isNonEmptyString(text)) return;
 
@@ -900,8 +969,7 @@
       // 1) site_visit (1x por sessão)
       sendSiteVisitOnce();
 
-      // 2) product_view (se conseguir detectar)
-      // (chamamos depois de um pequeno delay para dar chance do tema carregar JSON-LD/meta)
+      // 2) product_view
       setTimeout(function () {
         sendProductViewIfPossible();
       }, 250);
@@ -909,18 +977,19 @@
       // 3) view_cart (se estiver em /cart)
       sendViewCartOnceIfCartPage();
 
-      // 4) interceptores de add_to_cart e begin_checkout
+      // 4) interceptores e listeners
       installFetchInterceptor();
       installXmlHttpRequestInterceptor();
       attachBeginCheckoutListeners();
 
-      // Debug básico
       console.log("[KoraTracker] Storefront tracking inicializado.", {
         shop_domain: shopDomain,
         page_type: pageType,
         user_id: userId,
         session_id: sessionId,
-        events_url: eventsUrl
+        shopify_client_id: shopifyClientId || null,
+        events_url: eventsUrl,
+        leads_url: leadsUrl
       });
     } catch (e) {
       console.error("[KoraTracker] Erro na inicialização:", e);
