@@ -48,6 +48,11 @@
   var backendUrl = normalizeBaseUrl(CONFIG.backend_url);
   var eventsUrl = joinUrl(backendUrl, CONFIG.events_path);
   var leadsUrl = joinUrl(backendUrl, CONFIG.leads_path);
+  var contactLinkClaimPath = isNonEmptyString(CONFIG.contact_link_claim_path)
+    ? CONFIG.contact_link_claim_path.trim()
+    : "/api/tracking/contact-links/claim";
+  var contactLinkClaimUrl = joinUrl(backendUrl, contactLinkClaimPath);
+  var contactLinkClaimEnabled = CONFIG.contact_link_claim_enabled === true;
 
   var cookieNameUserId = isNonEmptyString(CONFIG.cookie_name_user_id)
     ? CONFIG.cookie_name_user_id.trim()
@@ -91,6 +96,57 @@
 
   var shopDomain = getShopDomain();
   var pageType = getPageType();
+
+  var CONTACT_LINK_TOKEN_PARAMETER = "kora_contact_token";
+  var CONTACT_LINK_TOKEN_STORAGE_KEY = "kora_contact_token";
+  var CONTACT_LINK_TOKEN_PATTERN = /^(?:[A-Za-z0-9]{10}|[A-Za-z0-9_-]{22})$/;
+
+  function captureContactLinkToken() {
+    var urls = [window.location.href];
+    try {
+      var navigation = window.performance && window.performance.getEntriesByType("navigation")[0];
+      if (navigation && navigation.name) urls.push(navigation.name);
+    } catch (_e) {}
+
+    var token = "";
+    for (var i = 0; i < urls.length; i++) {
+      try {
+        var candidateUrl = new URL(urls[i]);
+        if (candidateUrl.origin !== window.location.origin) continue;
+        var candidate = safeTrim(candidateUrl.searchParams.get(CONTACT_LINK_TOKEN_PARAMETER));
+        if (CONTACT_LINK_TOKEN_PATTERN.test(candidate)) {
+          token = candidate;
+          break;
+        }
+      } catch (_e) {}
+    }
+
+    if (token) {
+      try {
+        localStorage.setItem(CONTACT_LINK_TOKEN_STORAGE_KEY, token);
+        var tenant = String(CONFIG.tenant_slug || CONFIG.tenant || "storefront").trim().toLowerCase();
+        var domain = String(shopDomain || window.location.hostname || "store").trim().toLowerCase();
+        localStorage.setItem(
+          CONTACT_LINK_TOKEN_STORAGE_KEY + ":" + encodeURIComponent(tenant) + ":" + encodeURIComponent(domain),
+          token
+        );
+      } catch (_e) {}
+    }
+    try {
+      var url = new URL(window.location.href);
+      if (url.searchParams.has(CONTACT_LINK_TOKEN_PARAMETER)) {
+        url.searchParams.delete(CONTACT_LINK_TOKEN_PARAMETER);
+        window.history.replaceState(
+          window.history.state,
+          "",
+          url.pathname + url.search + url.hash
+        );
+      }
+    } catch (_e) {}
+    return token;
+  }
+
+  var contactLinkToken = contactLinkClaimEnabled ? captureContactLinkToken() : "";
 
   if (!eventsUrl) {
     console.warn("[KoraTracker] backend_url/events_path não configurado corretamente.");
@@ -342,6 +398,75 @@
     } catch (_e) {
       return "{}";
     }
+  }
+
+  var CONTACT_LINK_CLAIMED_STORAGE_KEY = "__kora_contact_link_claimed__";
+  var contactLinkClaimAttempted = false;
+
+  function wasContactLinkClaimedInSession() {
+    try {
+      var claimed = JSON.parse(
+        sessionStorage.getItem(CONTACT_LINK_CLAIMED_STORAGE_KEY) || "null"
+      );
+      return !!(
+        claimed &&
+        claimed.token === contactLinkToken &&
+        claimed.user_id === userId &&
+        claimed.session_id === sessionId
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function markContactLinkClaimedInSession() {
+    try {
+      sessionStorage.setItem(
+        CONTACT_LINK_CLAIMED_STORAGE_KEY,
+        safeJsonStringify({
+          token: contactLinkToken,
+          user_id: userId,
+          session_id: sessionId
+        })
+      );
+    } catch (_e) {}
+  }
+
+  function claimContactLinkIdentity() {
+    if (
+      !contactLinkClaimEnabled ||
+      contactLinkClaimAttempted ||
+      !contactLinkToken ||
+      !contactLinkClaimUrl ||
+      !window.fetch ||
+      wasContactLinkClaimedInSession()
+    ) {
+      return;
+    }
+    contactLinkClaimAttempted = true;
+
+    try {
+      var pageUrl = new URL(window.location.href);
+      pageUrl.searchParams.delete(CONTACT_LINK_TOKEN_PARAMETER);
+      fetch(contactLinkClaimUrl, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: safeJsonStringify({
+          token: contactLinkToken,
+          user_id: userId,
+          session_id: sessionId,
+          platform: provider || "shopify",
+          page_url: pageUrl.toString()
+        })
+      }).then(function (response) {
+        if (response.ok) {
+          markContactLinkClaimedInSession();
+        }
+      }).catch(function () {});
+    } catch (_e) {}
   }
 
   function sendEvent(actionType, extraData) {
@@ -966,6 +1091,8 @@
   // ============================================================
   function init() {
     try {
+      claimContactLinkIdentity();
+
       // 1) site_visit (1x por sessão)
       sendSiteVisitOnce();
 
