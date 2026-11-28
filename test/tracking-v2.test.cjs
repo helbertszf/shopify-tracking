@@ -1,0 +1,152 @@
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const test = require('node:test');
+const { runInNewContext } = require('node:vm');
+
+const tracker = readFileSync(join(__dirname, '..', 'tracking.js'), 'utf8');
+const sessionId = 'f5ee62fa-4e72-4fc3-9786-40e190d2c72f';
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function storage(initial = {}) {
+  const values = new Map(Object.entries(initial));
+  return {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+  };
+}
+
+function boot({ url, referrer, version, session = storage(), actionStatuses = [] }) {
+  const sent = [];
+  const listeners = new Map();
+  const timers = new Map();
+  let timerId = 0;
+  const window = {
+    __KORA_TRACKER_CONFIG__: {
+      provider: 'shopify', tracking_version: version, backend_url: 'https://api.example',
+      events_path: '/events', shop: { domain: 'example.myshopify.com' },
+    },
+    location: new URL(url),
+    crypto: { randomUUID },
+    fetch: async (path, options) => {
+      if (path === 'https://api.example/events') {
+        sent.push(options.body);
+        const status = actionStatuses.shift() ?? 200;
+        if (status instanceof Error) throw status;
+        return { status, ok: status === 200 };
+      }
+      if (path === '/cart.js') {
+        return { ok: true, json: async () => ({ total_price: 3000, item_count: 1 }) };
+      }
+      return { ok: true };
+    },
+  };
+  runInNewContext(tracker, {
+    window, URL, localStorage: storage(), sessionStorage: session,
+    document: {
+      readyState: 'complete', referrer,
+      cookie: '_kora_uid=returning.visitor; _shopify_y=original-alias',
+      getElementById: () => null,
+      addEventListener: (event, handler) => listeners.set(event, handler),
+    },
+    console: { log() {}, warn() {}, error() {} },
+    fetch: (...args) => window.fetch(...args),
+    setTimeout: (handler, delay) => {
+      timers.set(++timerId, { handler, delay });
+      return timerId;
+    },
+    clearTimeout: id => timers.delete(id),
+  });
+  return {
+    sent, listeners, window,
+    runTimer(delay) {
+      const timer = Array.from(timers).find(([, value]) => value.delay === delay);
+      assert.ok(timer, `expected timer after ${delay} ms`);
+      timers.delete(timer[0]);
+      timer[1].handler();
+    },
+    countTimer(delay) {
+      return Array.from(timers.values()).filter(timer => timer.delay === delay).length;
+    },
+  };
+}
+
+test('V2 keeps visitor, Shopify alias, session and original attribution across navigation', async () => {
+  const session = storage({ _kora_sid: sessionId });
+  const landing = 'https://store.example/?utm_source=campaign';
+  const originalReferrer = 'https://referral.example/';
+  const first = boot({ url: landing, referrer: originalReferrer, version: 2, session });
+  await settle();
+  const visit = JSON.parse(first.sent[0]);
+  assert.equal(visit.action_type, 'site_visit');
+  assert.equal(visit.user_id, 'returning.visitor');
+  assert.equal(visit.shopify_client_id, 'original-alias');
+  assert.equal(visit.session_id, sessionId);
+  assert.equal(visit.shop_domain, 'store.example');
+  assert.equal(visit.tracking_version, 2);
+  assert.equal(visit.platform, 'shopify');
+  assert.equal(visit.source, 'shopify_app_embed');
+
+  const second = boot({ url: 'https://store.example/cart', referrer: landing, version: 2, session });
+  await settle();
+  const cart = JSON.parse(second.sent[0]);
+  assert.equal(cart.action_type, 'view_cart');
+  assert.equal(cart.session_id, sessionId);
+  assert.equal(cart.landing_page_url, landing);
+  assert.equal(cart.page_url, 'https://store.example/cart');
+  assert.equal(cart.referrer, originalReferrer);
+  assert.equal(cart.session_started_at, visit.session_started_at);
+  assert.ok(Date.parse(cart.occurred_at) >= Date.parse(visit.occurred_at));
+  assert.notEqual(cart.client_event_id, visit.client_event_id);
+});
+
+test('V2 never sends storefront begin_checkout, including from fetch interception', async () => {
+  const page = boot({ url: 'https://store.example/', version: 2 });
+  await page.window.fetch('/checkout');
+  await settle();
+  assert.equal(page.listeners.has('click'), false);
+  assert.equal(page.listeners.has('submit'), false);
+  assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
+});
+
+test('legacy still sends one begin_checkout from repeated storefront triggers', async () => {
+  const page = boot({ url: 'https://store.example/' });
+  page.listeners.get('click')({ target: { closest: () => ({}) } });
+  page.listeners.get('submit')({ target: { getAttribute: () => '/checkout' } });
+  await page.window.fetch('/checkout');
+  await settle();
+  const events = page.sent.map(JSON.parse);
+  const checkout = events.filter(event => event.action_type === 'begin_checkout');
+  assert.equal(checkout.length, 1);
+  assert.equal(checkout[0].shop_domain, 'example.myshopify.com');
+  assert.equal(checkout[0].tracking_version, undefined);
+  assert.equal(checkout[0].client_event_id, undefined);
+});
+
+test('V2 rotates malformed legacy session IDs and retries with the same serialized event', async () => {
+  const session = storage({ _kora_sid: 'legacy-session' });
+  const page = boot({
+    url: 'https://store.example/', version: 2, session,
+    actionStatuses: [503, new Error('lost response'), 503],
+  });
+  await settle();
+  page.runTimer(1000);
+  await settle();
+  page.runTimer(2000);
+  await settle();
+  const event = JSON.parse(page.sent[0]);
+  assert.equal(event.session_id, session.getItem('_kora_sid'));
+  assert.notEqual(event.session_id, 'legacy-session');
+  assert.equal(event.user_id, 'returning.visitor');
+  assert.match(event.client_event_id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(page.sent, [page.sent[0], page.sent[0], page.sent[0]]);
+  assert.equal(page.countTimer(4000), 0);
+});
+
+test('V2 does not retry a permanent rejection', async () => {
+  const page = boot({ url: 'https://store.example/', version: 2, actionStatuses: [409] });
+  await settle();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.countTimer(1000), 0);
+});

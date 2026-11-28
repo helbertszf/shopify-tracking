@@ -68,6 +68,8 @@
 
   var provider = isNonEmptyString(CONFIG.provider) ? CONFIG.provider : "shopify";
   var source = isNonEmptyString(CONFIG.source) ? CONFIG.source : "shopify_app_embed";
+  var trackingV2 = CONFIG.tracking_version === 2 && provider.toLowerCase() === "shopify";
+  var V2_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
   // Page type: hoje você manda via data-attribute no root.
   function getPageType() {
@@ -286,7 +288,7 @@
       storageValue = sanitizeId(sessionStorage.getItem(sessionStorageKeySessionId));
     } catch (_e) {}
 
-    if (storageValue) return storageValue;
+    if (storageValue && (!trackingV2 || V2_SESSION_ID.test(storageValue))) return storageValue;
 
     var newId = generateUuid();
     try {
@@ -297,6 +299,34 @@
 
   var userId = getOrCreateUserId();
   var sessionId = getOrCreateSessionId();
+
+  function getSessionAttribution() {
+    var key = sessionStorageKeySessionId + ":attribution:v2";
+    var now = Date.now();
+    try {
+      var previous = JSON.parse(sessionStorage.getItem(key));
+      if (previous && previous.sessionId === sessionId) {
+        var started = Date.parse(previous.startedAt);
+        if (started <= now && started >= now - 30 * 86400000 &&
+            new URL(previous.landingPageUrl).origin === window.location.origin) {
+          return previous;
+        }
+      }
+    } catch (_e) {}
+
+    var attribution = {
+      sessionId: sessionId,
+      startedAt: new Date(now).toISOString(),
+      landingPageUrl: window.location.href,
+      referrer: document.referrer || null
+    };
+    try {
+      sessionStorage.setItem(key, JSON.stringify(attribution));
+    } catch (_e) {}
+    return attribution;
+  }
+
+  var sessionAttribution = trackingV2 ? getSessionAttribution() : null;
 
   // ============================================================
   // 4.1) Shopify clientId (best-effort via cookies)
@@ -492,6 +522,20 @@
       }
     }
 
+    if (trackingV2) {
+      payload.tracking_version = 2;
+      payload.platform = "shopify";
+      payload.source = "shopify_app_embed";
+      payload.shop_domain = window.location.hostname;
+      payload.client_event_id = generateUuid();
+      payload.occurred_at = new Date().toISOString();
+      payload.session_started_at = sessionAttribution.startedAt;
+      payload.landing_page_url = sessionAttribution.landingPageUrl;
+      payload.referrer = sessionAttribution.referrer;
+      sendTrackingV2(safeJsonStringify(payload), 0);
+      return;
+    }
+
     try {
       fetch(eventsUrl, {
         method: "POST",
@@ -503,6 +547,27 @@
       });
     } catch (e) {
       console.error("[KoraTracker] Falha ao executar fetch do evento:", actionType, e);
+    }
+  }
+
+  function sendTrackingV2(body, attempt) {
+    function retry() {
+      if (attempt < 2) {
+        setTimeout(function () { sendTrackingV2(body, attempt + 1); }, 1000 * Math.pow(2, attempt));
+      }
+    }
+
+    try {
+      fetch(eventsUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body,
+        keepalive: true
+      }).then(function (response) {
+        if (response.status === 408 || response.status === 429 || response.status >= 500) retry();
+      }, retry);
+    } catch (_e) {
+      retry();
     }
   }
 
@@ -860,6 +925,8 @@
   // 11) begin_checkout (1x por sessão)
   // ============================================================
   function sendBeginCheckoutOnce(extra) {
+    // In V2 the checkout pixel handles the Shopify checkout_started event.
+    if (trackingV2) return;
     if (getSessionFlag(BEGIN_CHECKOUT_SENT_KEY) === "1") return;
 
     var payload = extra && typeof extra === "object" ? extra : {};
@@ -1107,7 +1174,7 @@
       // 4) interceptores e listeners
       installFetchInterceptor();
       installXmlHttpRequestInterceptor();
-      attachBeginCheckoutListeners();
+      if (!trackingV2) attachBeginCheckoutListeners();
 
       console.log("[KoraTracker] Storefront tracking inicializado.", {
         shop_domain: shopDomain,
