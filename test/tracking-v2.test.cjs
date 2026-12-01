@@ -21,6 +21,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
+  const requestOptions = [];
   const listeners = new Map();
   const timers = new Map();
   let timerId = 0;
@@ -41,6 +42,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     crypto: { randomUUID },
     fetch: async (path, options) => {
       requests.push(path);
+      requestOptions.push({ path, referrerPolicy: options?.referrerPolicy });
       const response = fetchOverride?.(path, options);
       if (response !== undefined) return response;
       if (path === 'https://api.example/events') {
@@ -72,7 +74,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     clearTimeout: id => timers.delete(id),
   });
   return {
-    sent, requests, listeners, window,
+    sent, requests, requestOptions, listeners, window,
     runTimer(delay) {
       const timer = Array.from(timers).find(([, value]) => value.delay === delay);
       assert.ok(timer, `expected timer after ${delay} ms`);
@@ -362,12 +364,14 @@ test('Shopify strips tokens from outgoing and stored attribution even if history
   const page = boot({
     url: 'https://store.example/?kora_contact_token=abcdefghij&utm_source=example',
     referrer: 'https://ref.example/?kora_contact_token=abcdefghij',
-    historyAvailable: false, session,
+    historyAvailable: false, session, claimEnabled: true,
   });
   await settle();
   const event = JSON.parse(page.sent[0]);
   assert.equal(event.page_url, 'https://store.example/?utm_source=example');
   assert.equal(event.landing_page_url, event.page_url);
   assert.equal(event.referrer, 'https://ref.example/');
+  assert.equal(page.requestOptions.length, 3);
+  assert.ok(page.requestOptions.every(request => request.referrerPolicy === 'strict-origin'));
   assert.doesNotMatch(session.getItem('_kora_sid:attribution:v2'), /kora_contact_token/);
 });

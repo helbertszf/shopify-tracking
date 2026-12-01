@@ -575,6 +575,7 @@
         method: "POST",
         mode: "cors",
         credentials: "omit",
+        referrerPolicy: trackingV2 ? "strict-origin" : undefined,
         keepalive: true,
         headers: { "Content-Type": "application/json" },
         body: safeJsonStringify({
@@ -659,6 +660,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: body,
+        referrerPolicy: "strict-origin",
         keepalive: true
       }).then(function (response) {
         if (response.status === 408 || response.status === 429 || response.status >= 500) retry();
@@ -710,7 +712,8 @@
         fetch("/cart.js", {
           method: "GET",
           headers: { Accept: "application/json" },
-          credentials: "same-origin"
+          credentials: "same-origin",
+          referrerPolicy: trackingV2 ? "strict-origin" : undefined
         })
           .then(function (r) {
             if (!r || !r.ok) return null;
