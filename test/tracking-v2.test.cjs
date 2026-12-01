@@ -195,6 +195,7 @@ test('Shopify V2 starts when the asynchronously loaded privacy API allows analyt
   const shopify = {
     loadFeatures(features, callback) {
       assert.equal(features[0].name, 'consent-tracking-api');
+      assert.equal(features[0].version, '1.0');
       assert.equal(loaded, undefined);
       loaded = callback;
     },

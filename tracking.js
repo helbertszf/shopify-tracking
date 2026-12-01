@@ -59,7 +59,7 @@
     var shopify = window.Shopify;
     if (shopify && typeof shopify.loadFeatures === "function" &&
         (!shopify.customerPrivacy || typeof shopify.customerPrivacy.analyticsProcessingAllowed !== "function")) {
-      shopify.loadFeatures([{ name: "consent-tracking-api", version: "0.1" }], function (error) {
+      shopify.loadFeatures([{ name: "consent-tracking-api", version: "1.0" }], function (error) {
         if (!error) startIfAllowed();
       });
     }
