@@ -17,13 +17,15 @@ function storage(initial = {}) {
   };
 }
 
-function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(), actionStatuses = [] }) {
+function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(),
+  local = storage(), actionStatuses = [], shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
   const listeners = new Map();
   const timers = new Map();
   let timerId = 0;
   const window = {
+    Shopify: shopify,
     __KORA_TRACKER_CONFIG__: {
       provider, tracking_version: themeVersion, backend_url: 'https://api.example',
       events_path: '/events', shop: { domain: 'example.myshopify.com' },
@@ -45,7 +47,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     },
   };
   runInNewContext(tracker, {
-    window, URL, localStorage: storage(), sessionStorage: session,
+    window, URL, localStorage: local, sessionStorage: session,
     document: {
       readyState: 'complete', referrer,
       cookie: '_kora_uid=returning.visitor; _shopify_y=original-alias',
@@ -114,7 +116,7 @@ test('V2 never sends storefront begin_checkout, including from fetch interceptio
 });
 
 test('a different provider keeps legacy checkout handling without a version request', async () => {
-  const page = boot({ url: 'https://store.example/', provider: 'nuvemshop' });
+  const page = boot({ url: 'https://store.example/', provider: 'nuvemshop', shopify: null });
   page.listeners.get('click')({ target: { closest: () => ({}) } });
   page.listeners.get('submit')({ target: { getAttribute: () => '/checkout' } });
   await page.window.fetch('/checkout');
@@ -161,4 +163,60 @@ test('V2 does not retry a permanent rejection', async () => {
   await settle();
   assert.equal(page.sent.length, 1);
   assert.equal(page.countTimer(1000), 0);
+});
+
+test('Shopify V2 waits for analytics permission before storing identity or sending a visit', async () => {
+  let allowed = false;
+  const local = storage();
+  const session = storage();
+  const page = boot({
+    url: 'https://store.example/', local, session,
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+  });
+  await settle();
+  assert.deepEqual(page.requests, []);
+  assert.equal(local.getItem('_kora_uid'), null);
+  assert.equal(session.getItem('_kora_sid'), null);
+
+  allowed = true;
+  page.listeners.get('visitorConsentCollected')();
+  page.listeners.get('visitorConsentCollected')();
+  await settle();
+  assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
+  assert.equal(local.getItem('_kora_uid'), 'returning.visitor');
+  assert.ok(session.getItem('_kora_sid'));
+});
+
+test('Shopify V2 starts when the asynchronously loaded privacy API allows analytics', async () => {
+  let loaded;
+  const shopify = {
+    loadFeatures(features, callback) {
+      assert.equal(features[0].name, 'consent-tracking-api');
+      assert.equal(loaded, undefined);
+      loaded = callback;
+    },
+  };
+  const page = boot({ url: 'https://store.example/', shopify });
+  await settle();
+  assert.deepEqual(page.requests, []);
+  shopify.customerPrivacy = { analyticsProcessingAllowed: () => true };
+  loaded();
+  await settle();
+  assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
+});
+
+test('Shopify V2 drops a scheduled retry after analytics permission is withdrawn', async () => {
+  let allowed = true;
+  const page = boot({
+    url: 'https://store.example/', actionStatuses: [503],
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+  });
+  await settle();
+  assert.equal(page.sent.length, 1);
+  allowed = false;
+  page.listeners.get('visitorConsentCollected')();
+  page.runTimer(1000);
+  await settle();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.countTimer(2000), 0);
 });

@@ -1,4 +1,4 @@
-(function () {
+(function (startTracker) {
   "use strict";
 
   // ============================================================
@@ -17,6 +17,43 @@
   // 1) Config
   // ============================================================
   var CONFIG = window.__KORA_TRACKER_CONFIG__ || {};
+  var provider = typeof CONFIG.provider === "string" && CONFIG.provider.trim()
+    ? CONFIG.provider : "shopify";
+  var trackingV2 = provider.toLowerCase() === "shopify";
+  var started = false;
+
+  function analyticsAllowed() {
+    if (!trackingV2) return true;
+    try {
+      var privacy = window.Shopify && window.Shopify.customerPrivacy;
+      return !!privacy && privacy.analyticsProcessingAllowed() === true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function startIfAllowed() {
+    if (started || (trackingV2 && document.readyState === "loading") || !analyticsAllowed()) return;
+    started = true;
+    startTracker(CONFIG, provider, trackingV2, analyticsAllowed);
+  }
+
+  if (trackingV2) {
+    document.addEventListener("visitorConsentCollected", startIfAllowed);
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", startIfAllowed, { once: true });
+    }
+    var shopify = window.Shopify;
+    if (shopify && typeof shopify.loadFeatures === "function" &&
+        (!shopify.customerPrivacy || typeof shopify.customerPrivacy.analyticsProcessingAllowed !== "function")) {
+      shopify.loadFeatures([{ name: "consent-tracking-api", version: "0.1" }], function (error) {
+        if (!error) startIfAllowed();
+      });
+    }
+  }
+  startIfAllowed();
+})(function (CONFIG, provider, trackingV2, analyticsAllowed) {
+  "use strict";
 
   function isNonEmptyString(value) {
     return typeof value === "string" && value.trim().length > 0;
@@ -66,10 +103,7 @@
     ? CONFIG.session_storage_key_session_id.trim()
     : "_kora_sid";
 
-  var provider = isNonEmptyString(CONFIG.provider) ? CONFIG.provider : "shopify";
   var source = isNonEmptyString(CONFIG.source) ? CONFIG.source : "shopify_app_embed";
-  // Publish after the API and checkout pixel are ready on every storefront using this file.
-  var trackingV2 = provider.toLowerCase() === "shopify";
   var V2_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
   // Page type: hoje você manda via data-attribute no root.
@@ -465,6 +499,7 @@
 
   function claimContactLinkIdentity() {
     if (
+      !analyticsAllowed() ||
       !contactLinkClaimEnabled ||
       contactLinkClaimAttempted ||
       !contactLinkToken ||
@@ -493,7 +528,7 @@
           page_url: pageUrl.toString()
         })
       }).then(function (response) {
-        if (response.ok) {
+        if (response.ok && analyticsAllowed()) {
           markContactLinkClaimedInSession();
         }
       }).catch(function () {});
@@ -501,7 +536,7 @@
   }
 
   function sendEvent(actionType, extraData) {
-    if (!eventsUrl) return;
+    if (!eventsUrl || !analyticsAllowed()) return;
 
     // atualiza o clientId antes de cada envio (se o cookie aparecer depois)
     // sem isso, em alguns cenários ele poderia ser null na primeira página.
@@ -552,6 +587,8 @@
   }
 
   function sendTrackingV2(body, attempt) {
+    if (!analyticsAllowed()) return;
+
     function retry() {
       if (attempt < 2) {
         setTimeout(function () { sendTrackingV2(body, attempt + 1); }, 1000 * Math.pow(2, attempt));
@@ -860,7 +897,7 @@
   }
 
   function sendProductViewIfPossible() {
-    if (!isLikelyProductPage()) return;
+    if (!analyticsAllowed() || !isLikelyProductPage()) return;
 
     var key = "__kora_pv__" + String(window.location && window.location.href ? window.location.href : "");
     if (getSessionFlag(key) === "1") return;
@@ -887,6 +924,7 @@
     }
 
     fetchCartJson(2000).then(function (cartJson) {
+      if (!analyticsAllowed()) return;
       var cartInfo = normalizeCartForEvent(cartJson);
       sendEvent("site_visit", {
         cart_value: cartInfo.cart_value,
@@ -913,6 +951,7 @@
     if (getSessionFlag(VIEW_CART_SENT_KEY) === "1") return;
 
     fetchCartJson(2500).then(function (cartJson) {
+      if (!analyticsAllowed()) return;
       var cartInfo = normalizeCartForEvent(cartJson);
       sendEvent("view_cart", {
         cart_value: cartInfo.cart_value,
@@ -1071,6 +1110,7 @@
         } catch (_e) {}
 
         return originalFetch.apply(this, args).then(function (response) {
+          if (!analyticsAllowed()) return response;
           try {
             if (url.indexOf("/cart/add") !== -1) {
               var clone = response.clone();
@@ -1120,7 +1160,7 @@
 
         xhr.addEventListener("load", function () {
           try {
-            if (!requestUrl) return;
+            if (!requestUrl || !analyticsAllowed()) return;
 
             if (requestUrl.indexOf("/cart/add") !== -1) {
               var text = xhr.responseText;
@@ -1197,4 +1237,4 @@
   } else {
     init();
   }
-})();
+});
