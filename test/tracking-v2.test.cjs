@@ -18,7 +18,7 @@ function storage(initial = {}) {
   });
 }
 
-function boot({ url, referrer, provider = 'shopify', themeVersion, tenantSlug, recovery, shopDomain = "example.myshopify.com", locks, session = storage(),
+function boot({ url, referrer, provider = 'shopify', themeVersion, tenantSlug, recovery, product, shopDomain = "example.myshopify.com", locks, session = storage(),
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
@@ -34,7 +34,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, tenantSlug, r
     __KORA_TRACKER_CONFIG__: {
       provider, tracking_version: themeVersion, backend_url: 'https://api.example',
       events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: shopDomain },
-      tenant_slug: tenantSlug, shopify_cart_recovery: recovery,
+      tenant_slug: tenantSlug, shopify_cart_recovery: recovery, product,
     },
     location: new URL(url),
     history: {
@@ -403,8 +403,8 @@ function bootPilot(options = {}) {
   const visits = [];
   let currentCart = cart();
   const {
-    snapshotStatuses = [], acknowledge = true, url = store + '/products/bolsa',
-    cartResponse, ...settings
+    snapshotStatuses = [], visitStatuses = [], acknowledge = true, url = store + '/products/bolsa',
+    cartResponse, mutationStatus = 200, ...settings
   } = options;
   const page = boot({
     ...pilot, ...settings, url,
@@ -419,17 +419,19 @@ function bootPilot(options = {}) {
         const event = JSON.parse(init.body);
         if (event.action_type !== 'shopify_cart_snapshot') {
           visits.push(event);
-          return { ok: true, status: 200 };
+          const status = event.action_type === 'site_visit' ? visitStatuses.shift() ?? 200 : 200;
+          return { ok: status === 200, status };
         }
-        snapshots.push({ event, body: init.body, referrerPolicy: init.referrerPolicy });
+        snapshots.push({ event, body: init.body, referrerPolicy: init.referrerPolicy, keepalive: init.keepalive });
         const status = snapshotStatuses.shift() ?? 204;
         return {
           ok: status === 204, status,
+          json: async () => ({ code: status === 409 ? "SHOPIFY_CART_SESSION_UNCONFIRMED" : null }),
           headers: { get: name => name === 'X-Kora-Cart-Observation' && acknowledge ? event.client_event_id : null },
         };
       }
       if (String(path?.url ?? path).includes('/cart/')) {
-        return { ok: true, clone: () => ({ json: async () => ({ items: [] }) }) };
+        return { ok: mutationStatus === 200, status: mutationStatus, clone: () => ({ json: async () => ({ items: [] }) }) };
       }
     },
   });
@@ -590,4 +592,81 @@ test('revocation discards an in-flight cart read and a retry even after the shop
   await page.readCart();
   assert.equal(page.snapshots.length, 2);
   assert.notEqual(page.snapshots[1].event.client_event_id, beforeRevocation);
+});
+
+test('the first unconfirmed cart repairs a failed legacy visit, then retries the same snapshot', async () => {
+  const session = storage({ _kora_sid: sessionId });
+  const page = bootPilot({ session, visitStatuses: [503, 200], snapshotStatuses: [409, 204] });
+  await settle();
+  assert.equal(session.getItem('__kora_site_visit_sent__'), null);
+
+  await page.readCart();
+  assert.equal(session.getItem('__kora_site_visit_sent__'), '1');
+  assert.equal(page.visits.length, 2);
+  assert.equal(page.visits[1].session_id, sessionId);
+  assert.equal(page.visits[1].user_id, page.snapshots[0].event.user_id);
+  await page.readCart(500);
+  assert.equal(page.snapshots.length, 2);
+  assert.equal(page.snapshots[1].body, page.snapshots[0].body);
+});
+
+test('a large acknowledged cart emits a small keepalive checkout marker', async () => {
+  const page = bootPilot({ themeVersion: 2 });
+  const largeCart = cart();
+  largeCart.items = Array.from({ length: 44 }, (_, i) => ({
+    ...largeCart.items[0], variant_id: i + 100, title: 'a'.repeat(235),
+    image: 'https://cdn.example/' + 'a'.repeat(800) + '.jpg',
+  }));
+  await settle();
+  page.setCart(largeCart);
+  await page.readCart();
+  assert.ok(new Blob([page.snapshots[0].body]).size >= 48000);
+  assert.equal(page.snapshots[0].keepalive, false);
+  await page.window.fetch('/checkout');
+  const marker = page.snapshots[1];
+  assert.equal(marker.keepalive, true);
+  assert.equal(marker.event.checkout_started, true);
+  assert.deepEqual(marker.event.cart_snapshot, {
+    cart_token: 'cart-token-1', currency: 'BRL', total_price: 0, items: [],
+  });
+});
+
+test('a later checkout marker is allowed after another tab empties and refills the same token', async () => {
+  const local = storage();
+  const first = bootPilot({ local });
+  const otherTab = bootPilot({ local });
+  await first.readCart();
+  await first.window.fetch('/checkout');
+  assert.equal(first.snapshots.filter(({ event }) => event.checkout_started).length, 1);
+  otherTab.setCart(cart('cart-token-1', 0));
+  await otherTab.readCart();
+  otherTab.setCart(cart('cart-token-1', 2));
+  await otherTab.window.fetch('/cart/change.js', { method: 'POST' });
+  await otherTab.readCart();
+
+  await first.window.fetch('/checkout');
+  const markers = first.snapshots.filter(({ event }) => event.checkout_started);
+  assert.equal(markers.length, 2);
+  assert.ok(markers[1].event.occurred_at > markers[0].event.occurred_at);
+});
+
+test('legacy pilot never puts the contact token in the product dedupe key', async () => {
+  const session = storage();
+  const page = bootPilot({
+    session, historyAvailable: false, product: { id: 12, title: 'Bolsa' }, url: store + '/products/bolsa?kora_contact_token=AbC123dEfG',
+  });
+  await page.readCart(250);
+  assert.ok(Object.keys(session).some(key => key.startsWith('__kora_pv__')));
+  assert.ok(Object.keys(session).every(key => !key.includes('AbC123dEfG')));
+});
+
+test('a stock-limited 422 from cart/add still refreshes the partially updated cart', async () => {
+  const page = bootPilot({ mutationStatus: 422 });
+  page.setCart(cart('cart-token-1', 0));
+  await page.readCart();
+  page.setCart(cart('cart-token-1', 2));
+  const response = await page.window.fetch('/cart/add.js', { method: 'POST' });
+  assert.equal(response.status, 422);
+  await page.readCart();
+  assert.equal(page.snapshots[1].event.cart_snapshot.items[0].quantity, 2);
 });
