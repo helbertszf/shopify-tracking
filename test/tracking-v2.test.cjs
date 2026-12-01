@@ -18,7 +18,7 @@ function storage(initial = {}) {
 }
 
 function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(),
-  local = storage(), actionStatuses = [], shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true } } }) {
+  local = storage(), actionStatuses = [], claimEnabled = false, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
   const listeners = new Map();
@@ -28,9 +28,12 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     Shopify: shopify,
     __KORA_TRACKER_CONFIG__: {
       provider, tracking_version: themeVersion, backend_url: 'https://api.example',
-      events_path: '/events', shop: { domain: 'example.myshopify.com' },
+      events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: 'example.myshopify.com' },
     },
     location: new URL(url),
+    history: {
+      replaceState(_state, _title, path) { window.location = new URL(path, window.location.href); },
+    },
     crypto: { randomUUID },
     fetch: async (path, options) => {
       requests.push(path);
@@ -219,4 +222,25 @@ test('Shopify V2 drops a scheduled retry after analytics permission is withdrawn
   await settle();
   assert.equal(page.sent.length, 1);
   assert.equal(page.countTimer(2000), 0);
+});
+
+test('Shopify removes the contact token from the URL and claims it only after analytics permission', async () => {
+  let allowed = false;
+  const local = storage();
+  const page = boot({
+    url: 'https://store.example/?kora_contact_token=abcdefghij&utm_source=example',
+    local, claimEnabled: true,
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+  });
+  await settle();
+  assert.equal(page.window.location.search, '?utm_source=example');
+  assert.equal(local.getItem('kora_contact_token'), null);
+  assert.deepEqual(page.requests, []);
+
+  allowed = true;
+  page.listeners.get('visitorConsentCollected')();
+  await settle();
+  assert.equal(local.getItem('kora_contact_token'), 'abcdefghij');
+  assert.equal(page.requests.filter(url => url.endsWith('/contact-links/claim')).length, 1);
+  assert.equal(new URL(JSON.parse(page.sent[0]).page_url).search, '?utm_source=example');
 });

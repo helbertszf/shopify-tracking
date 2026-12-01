@@ -21,6 +21,17 @@
     ? CONFIG.provider : "shopify";
   var trackingV2 = provider.toLowerCase() === "shopify";
   var started = false;
+  var initialLinkToken = null;
+  if (trackingV2 && CONFIG.contact_link_claim_enabled === true) {
+    try {
+      var pageUrl = new URL(window.location.href);
+      initialLinkToken = pageUrl.searchParams.get("kora_contact_token");
+      if (initialLinkToken !== null) {
+        pageUrl.searchParams.delete("kora_contact_token");
+        window.history.replaceState(window.history.state, "", pageUrl.pathname + pageUrl.search + pageUrl.hash);
+      }
+    } catch (_e) {}
+  }
 
   function analyticsAllowed() {
     if (!trackingV2) return true;
@@ -35,7 +46,9 @@
   function startIfAllowed() {
     if (started || (trackingV2 && document.readyState === "loading") || !analyticsAllowed()) return;
     started = true;
-    startTracker(CONFIG, provider, trackingV2, analyticsAllowed);
+    var linkToken = initialLinkToken;
+    initialLinkToken = null;
+    startTracker(CONFIG, provider, trackingV2, analyticsAllowed, linkToken);
   }
 
   if (trackingV2) {
@@ -52,7 +65,7 @@
     }
   }
   startIfAllowed();
-})(function (CONFIG, provider, trackingV2, analyticsAllowed) {
+})(function (CONFIG, provider, trackingV2, analyticsAllowed, linkToken) {
   "use strict";
 
   function isNonEmptyString(value) {
@@ -145,8 +158,8 @@
       if (navigation && navigation.name) urls.push(navigation.name);
     } catch (_e) {}
 
-    var token = "";
-    for (var i = 0; i < urls.length; i++) {
+    var token = CONTACT_LINK_TOKEN_PATTERN.test(linkToken || "") ? linkToken : "";
+    for (var i = 0; !token && i < urls.length; i++) {
       try {
         var candidateUrl = new URL(urls[i]);
         if (candidateUrl.origin !== window.location.origin) continue;
