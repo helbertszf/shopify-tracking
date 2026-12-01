@@ -21,6 +21,9 @@
     ? CONFIG.provider : "shopify";
   var trackingV2 = provider.toLowerCase() === "shopify";
   var started = false;
+  var previouslyAllowed = false;
+  var consentRevision = 0;
+  var resumeTracker;
   var initialLinkToken = null;
   if (trackingV2 && CONFIG.contact_link_claim_enabled === true) {
     try {
@@ -33,26 +36,44 @@
     } catch (_e) {}
   }
 
-  function analyticsAllowed() {
+  function trackingAllowed() {
     if (!trackingV2) return true;
     try {
       var privacy = window.Shopify && window.Shopify.customerPrivacy;
-      return !!privacy && privacy.analyticsProcessingAllowed() === true;
+      return !!privacy && privacy.analyticsProcessingAllowed() === true &&
+        privacy.marketingAllowed() === true;
     } catch (_e) {
       return false;
     }
   }
 
   function startIfAllowed() {
-    if (started || (trackingV2 && document.readyState === "loading") || !analyticsAllowed()) return;
+    if (started || (trackingV2 && document.readyState === "loading") || !trackingAllowed()) return;
     started = true;
+    previouslyAllowed = true;
     var linkToken = initialLinkToken;
     initialLinkToken = null;
-    startTracker(CONFIG, provider, trackingV2, analyticsAllowed, linkToken);
+    resumeTracker = startTracker(CONFIG, provider, trackingV2, permittedConsentRevision, linkToken);
+  }
+
+  function permittedConsentRevision() {
+    return trackingAllowed() ? consentRevision : null;
+  }
+
+  function onConsentChange() {
+    if (!trackingAllowed()) {
+      if (previouslyAllowed) consentRevision++;
+      previouslyAllowed = false;
+    } else if (!started) {
+      startIfAllowed();
+    } else if (!previouslyAllowed) {
+      previouslyAllowed = true;
+      resumeTracker();
+    }
   }
 
   if (trackingV2) {
-    document.addEventListener("visitorConsentCollected", startIfAllowed);
+    document.addEventListener("visitorConsentCollected", onConsentChange);
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", startIfAllowed, { once: true });
     }
@@ -65,8 +86,16 @@
     }
   }
   startIfAllowed();
-})(function (CONFIG, provider, trackingV2, analyticsAllowed, linkToken) {
+})(function (CONFIG, provider, trackingV2, permittedConsentRevision, linkToken) {
   "use strict";
+
+  function trackingAllowed() {
+    return permittedConsentRevision() !== null;
+  }
+
+  function sameConsent(revision) {
+    return revision !== null && revision === permittedConsentRevision();
+  }
 
   function isNonEmptyString(value) {
     return typeof value === "string" && value.trim().length > 0;
@@ -512,7 +541,7 @@
 
   function claimContactLinkIdentity() {
     if (
-      !analyticsAllowed() ||
+      !trackingAllowed() ||
       !contactLinkClaimEnabled ||
       contactLinkClaimAttempted ||
       !contactLinkToken ||
@@ -523,6 +552,7 @@
       return;
     }
     contactLinkClaimAttempted = true;
+    var revision = permittedConsentRevision();
 
     try {
       var pageUrl = new URL(window.location.href);
@@ -541,7 +571,7 @@
           page_url: pageUrl.toString()
         })
       }).then(function (response) {
-        if (response.ok && analyticsAllowed()) {
+        if (response.ok && sameConsent(revision)) {
           markContactLinkClaimedInSession();
         }
       }).catch(function () {});
@@ -549,7 +579,8 @@
   }
 
   function sendEvent(actionType, extraData) {
-    if (!eventsUrl || !analyticsAllowed()) return;
+    var revision = permittedConsentRevision();
+    if (!eventsUrl || revision === null) return;
 
     // atualiza o clientId antes de cada envio (se o cookie aparecer depois)
     // sem isso, em alguns cenários ele poderia ser null na primeira página.
@@ -581,7 +612,7 @@
       payload.session_started_at = sessionAttribution.startedAt;
       payload.landing_page_url = sessionAttribution.landingPageUrl;
       payload.referrer = sessionAttribution.referrer;
-      sendTrackingV2(safeJsonStringify(payload), 0);
+      sendTrackingV2(safeJsonStringify(payload), 0, revision);
       return;
     }
 
@@ -599,12 +630,12 @@
     }
   }
 
-  function sendTrackingV2(body, attempt) {
-    if (!analyticsAllowed()) return;
+  function sendTrackingV2(body, attempt, revision) {
+    if (!sameConsent(revision)) return;
 
     function retry() {
       if (attempt < 2) {
-        setTimeout(function () { sendTrackingV2(body, attempt + 1); }, 1000 * Math.pow(2, attempt));
+        setTimeout(function () { sendTrackingV2(body, attempt + 1, revision); }, 1000 * Math.pow(2, attempt));
       }
     }
 
@@ -910,7 +941,7 @@
   }
 
   function sendProductViewIfPossible() {
-    if (!analyticsAllowed() || !isLikelyProductPage()) return;
+    if (!trackingAllowed() || !isLikelyProductPage()) return;
 
     var key = "__kora_pv__" + String(window.location && window.location.href ? window.location.href : "");
     if (getSessionFlag(key) === "1") return;
@@ -931,13 +962,15 @@
   // ============================================================
   // 9) site_visit (1x por sessão)
   // ============================================================
+  var siteVisitRevision = null;
+
   function sendSiteVisitOnce() {
-    if (getSessionFlag(SITE_VISIT_SENT_KEY) === "1") {
-      return;
-    }
+    var revision = permittedConsentRevision();
+    if (revision === null || siteVisitRevision === revision || getSessionFlag(SITE_VISIT_SENT_KEY) === "1") return;
+    siteVisitRevision = revision;
 
     fetchCartJson(2000).then(function (cartJson) {
-      if (!analyticsAllowed()) return;
+      if (!sameConsent(revision)) return;
       var cartInfo = normalizeCartForEvent(cartJson);
       sendEvent("site_visit", {
         cart_value: cartInfo.cart_value,
@@ -959,12 +992,16 @@
     return false;
   }
 
+  var viewCartRevision = null;
+
   function sendViewCartOnceIfCartPage() {
-    if (!isCartPage()) return;
-    if (getSessionFlag(VIEW_CART_SENT_KEY) === "1") return;
+    var revision = permittedConsentRevision();
+    if (revision === null || !isCartPage() || viewCartRevision === revision ||
+        getSessionFlag(VIEW_CART_SENT_KEY) === "1") return;
+    viewCartRevision = revision;
 
     fetchCartJson(2500).then(function (cartJson) {
-      if (!analyticsAllowed()) return;
+      if (!sameConsent(revision)) return;
       var cartInfo = normalizeCartForEvent(cartJson);
       sendEvent("view_cart", {
         cart_value: cartInfo.cart_value,
@@ -1117,19 +1154,21 @@
 
       window.fetch = function () {
         var args = arguments;
+        var revision = permittedConsentRevision();
         var url = "";
         try {
           url = args && args[0] ? String(args[0]) : "";
         } catch (_e) {}
 
         return originalFetch.apply(this, args).then(function (response) {
-          if (!analyticsAllowed()) return response;
+          if (!sameConsent(revision)) return response;
           try {
             if (url.indexOf("/cart/add") !== -1) {
               var clone = response.clone();
               clone
                 .json()
                 .then(function (json) {
+                  if (!sameConsent(revision)) return;
                   var items = normalizeAddToCartResponseToItems(json);
                   for (var i = 0; i < items.length; i++) {
                     sendAddToCartFromItem(items[i]);
@@ -1160,6 +1199,12 @@
       function XhrProxy() {
         var xhr = new OriginalXHR();
         var requestUrl = "";
+        var revision = null;
+        var originalSend = xhr.send;
+        xhr.send = function () {
+          revision = permittedConsentRevision();
+          return originalSend.apply(xhr, arguments);
+        };
 
         var originalOpen = xhr.open;
         xhr.open = function (method, url) {
@@ -1173,7 +1218,7 @@
 
         xhr.addEventListener("load", function () {
           try {
-            if (!requestUrl || !analyticsAllowed()) return;
+            if (!requestUrl || !sameConsent(revision)) return;
 
             if (requestUrl.indexOf("/cart/add") !== -1) {
               var text = xhr.responseText;
@@ -1210,20 +1255,21 @@
   // ============================================================
   // 13) Bootstrap
   // ============================================================
+  function sendInitialEvents() {
+    var revision = permittedConsentRevision();
+    if (revision === null) return;
+
+    claimContactLinkIdentity();
+    sendSiteVisitOnce();
+    setTimeout(function () {
+      if (sameConsent(revision)) sendProductViewIfPossible();
+    }, 250);
+    sendViewCartOnceIfCartPage();
+  }
+
   function init() {
     try {
-      claimContactLinkIdentity();
-
-      // 1) site_visit (1x por sessão)
-      sendSiteVisitOnce();
-
-      // 2) product_view
-      setTimeout(function () {
-        sendProductViewIfPossible();
-      }, 250);
-
-      // 3) view_cart (se estiver em /cart)
-      sendViewCartOnceIfCartPage();
+      sendInitialEvents();
 
       // 4) interceptores e listeners
       installFetchInterceptor();
@@ -1250,4 +1296,6 @@
   } else {
     init();
   }
+
+  return sendInitialEvents;
 });

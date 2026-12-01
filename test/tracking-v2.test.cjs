@@ -18,7 +18,7 @@ function storage(initial = {}) {
 }
 
 function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(),
-  local = storage(), actionStatuses = [], claimEnabled = false, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true } } }) {
+  local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
   const listeners = new Map();
@@ -26,6 +26,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
   let timerId = 0;
   const window = {
     Shopify: shopify,
+    XMLHttpRequest,
     __KORA_TRACKER_CONFIG__: {
       provider, tracking_version: themeVersion, backend_url: 'https://api.example',
       events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: 'example.myshopify.com' },
@@ -37,6 +38,8 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     crypto: { randomUUID },
     fetch: async (path, options) => {
       requests.push(path);
+      const response = fetchOverride?.(path, options);
+      if (response !== undefined) return response;
       if (path === 'https://api.example/events') {
         sent.push(options.body);
         const status = actionStatuses.shift() ?? 200;
@@ -174,7 +177,7 @@ test('Shopify V2 waits for analytics permission before storing identity or sendi
   const session = storage();
   const page = boot({
     url: 'https://store.example/', local, session,
-    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
   });
   await settle();
   assert.deepEqual(page.requests, []);
@@ -203,7 +206,7 @@ test('Shopify V2 starts when the asynchronously loaded privacy API allows analyt
   const page = boot({ url: 'https://store.example/', shopify });
   await settle();
   assert.deepEqual(page.requests, []);
-  shopify.customerPrivacy = { analyticsProcessingAllowed: () => true };
+  shopify.customerPrivacy = { analyticsProcessingAllowed: () => true, marketingAllowed: () => true };
   loaded();
   await settle();
   assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
@@ -213,7 +216,7 @@ test('Shopify V2 drops a scheduled retry after analytics permission is withdrawn
   let allowed = true;
   const page = boot({
     url: 'https://store.example/', actionStatuses: [503],
-    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
   });
   await settle();
   assert.equal(page.sent.length, 1);
@@ -231,7 +234,7 @@ test('Shopify removes the contact token from the URL and claims it only after an
   const page = boot({
     url: 'https://store.example/?kora_contact_token=abcdefghij&utm_source=example',
     local, claimEnabled: true,
-    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed } },
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
   });
   await settle();
   assert.equal(page.window.location.search, '?utm_source=example');
@@ -244,4 +247,99 @@ test('Shopify removes the contact token from the URL and claims it only after an
   assert.equal(local.getItem('kora_contact_token'), 'abcdefghij');
   assert.equal(page.requests.filter(url => url.endsWith('/contact-links/claim')).length, 1);
   assert.equal(new URL(JSON.parse(page.sent[0]).page_url).search, '?utm_source=example');
+});
+
+test('Shopify requires marketing permission before sending actions that can trigger Flows or link a contact', async () => {
+  const local = storage();
+  const page = boot({
+    url: 'https://store.example/?kora_contact_token=abcdefghij', local, claimEnabled: true,
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => false } },
+  });
+  await settle();
+  assert.deepEqual(page.requests, []);
+  assert.equal(local.getItem('_kora_uid'), null);
+  assert.equal(local.getItem('kora_contact_token'), null);
+});
+
+test('Shopify drops a retry from before revocation even if consent returns before its timer', async () => {
+  let allowed = true;
+  const page = boot({
+    url: 'https://store.example/', actionStatuses: [503],
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
+  });
+  await settle();
+  allowed = false;
+  page.listeners.get('visitorConsentCollected')();
+  allowed = true;
+  page.listeners.get('visitorConsentCollected')();
+  page.runTimer(1000);
+  await settle();
+  assert.equal(page.sent.length, 1);
+});
+
+test('Shopify retries an unsent initial visit after new consent without reinstalling interceptors', async () => {
+  let allowed = true;
+  const pending = [];
+  const page = boot({
+    url: 'https://store.example/',
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
+    fetchOverride: path => path === '/cart.js' ? new Promise(resolve => pending.push(resolve)) : undefined,
+  });
+  const installedFetch = page.window.fetch;
+  allowed = false;
+  page.listeners.get('visitorConsentCollected')();
+  allowed = true;
+  page.listeners.get('visitorConsentCollected')();
+  assert.equal(page.window.fetch, installedFetch);
+  assert.equal(pending.length, 2);
+  pending[0]({ ok: true, json: async () => ({ total_price: 100, item_count: 1 }) });
+  await settle();
+  assert.deepEqual(page.sent, []);
+  pending[1]({ ok: true, json: async () => ({ total_price: 200, item_count: 1 }) });
+  await settle();
+  assert.equal(page.sent.length, 1);
+  assert.equal(JSON.parse(page.sent[0]).cart_value, 2);
+});
+
+test('Shopify drops fetch and XHR cart actions that start during revocation and finish after new consent', async () => {
+  let allowed = true;
+  let finishFetch;
+  class Xhr {
+    open() {}
+    send() {}
+    addEventListener(_name, handler) { this.load = handler; }
+  }
+  const cartItem = { id: 123, product_id: 456, title: 'Example', price: 100, quantity: 1 };
+  const page = boot({
+    url: 'https://store.example/', XMLHttpRequest: Xhr,
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
+    fetchOverride: path => path === '/cart/add.js' ? new Promise(resolve => { finishFetch = resolve; }) : undefined,
+  });
+  await settle();
+  allowed = false;
+  page.listeners.get('visitorConsentCollected')();
+  const blockedFetch = page.window.fetch('/cart/add.js');
+  const blockedXhr = new page.window.XMLHttpRequest();
+  blockedXhr.open('POST', '/cart/add.js');
+  blockedXhr.send();
+  allowed = true;
+  page.listeners.get('visitorConsentCollected')();
+  const cartResponse = { clone: () => ({ json: async () => cartItem }) };
+  finishFetch(cartResponse);
+  await blockedFetch;
+  blockedXhr.responseText = JSON.stringify(cartItem);
+  blockedXhr.load();
+  await settle();
+  assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
+
+  const allowedFetch = page.window.fetch('/cart/add.js');
+  finishFetch(cartResponse);
+  await allowedFetch;
+  const allowedXhr = new page.window.XMLHttpRequest();
+  allowedXhr.open('POST', '/cart/add.js');
+  allowedXhr.send();
+  allowedXhr.responseText = JSON.stringify(cartItem);
+  allowedXhr.load();
+  await settle();
+  assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit', 'add_to_cart', 'add_to_cart']);
 });
