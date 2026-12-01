@@ -18,7 +18,7 @@ function storage(initial = {}) {
 }
 
 function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(),
-  local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
+  local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
   const listeners = new Map();
@@ -33,7 +33,10 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     },
     location: new URL(url),
     history: {
-      replaceState(_state, _title, path) { window.location = new URL(path, window.location.href); },
+      replaceState(_state, _title, path) {
+        if (!historyAvailable) throw new Error("history unavailable");
+        window.location = new URL(path, window.location.href);
+      },
     },
     crypto: { randomUUID },
     fetch: async (path, options) => {
@@ -342,4 +345,29 @@ test('Shopify drops fetch and XHR cart actions that start during revocation and 
   allowedXhr.load();
   await settle();
   assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit', 'add_to_cart', 'add_to_cart']);
+});
+
+test('Shopify strips tokens from the URL when the contact claim is disabled', async () => {
+  const local = storage();
+  const page = boot({ url: 'https://store.example/?kora_contact_token=abcdefghij', local });
+  await settle();
+  assert.equal(page.window.location.search, '');
+  assert.equal(local.getItem('kora_contact_token'), null);
+  assert.equal(JSON.parse(page.sent[0]).page_url, 'https://store.example/');
+  assert.equal(JSON.parse(page.sent[0]).landing_page_url, 'https://store.example/');
+});
+
+test('Shopify strips tokens from outgoing and stored attribution even if history cannot be replaced', async () => {
+  const session = storage();
+  const page = boot({
+    url: 'https://store.example/?kora_contact_token=abcdefghij&utm_source=example',
+    referrer: 'https://ref.example/?kora_contact_token=abcdefghij',
+    historyAvailable: false, session,
+  });
+  await settle();
+  const event = JSON.parse(page.sent[0]);
+  assert.equal(event.page_url, 'https://store.example/?utm_source=example');
+  assert.equal(event.landing_page_url, event.page_url);
+  assert.equal(event.referrer, 'https://ref.example/');
+  assert.doesNotMatch(session.getItem('_kora_sid:attribution:v2'), /kora_contact_token/);
 });

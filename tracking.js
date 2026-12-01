@@ -25,11 +25,13 @@
   var consentRevision = 0;
   var resumeTracker;
   var initialLinkToken = null;
-  if (trackingV2 && CONFIG.contact_link_claim_enabled === true) {
+  if (trackingV2) {
     try {
       var pageUrl = new URL(window.location.href);
-      initialLinkToken = pageUrl.searchParams.get("kora_contact_token");
-      if (initialLinkToken !== null) {
+      if (pageUrl.searchParams.has("kora_contact_token")) {
+        if (CONFIG.contact_link_claim_enabled === true) {
+          initialLinkToken = pageUrl.searchParams.get("kora_contact_token");
+        }
         pageUrl.searchParams.delete("kora_contact_token");
         window.history.replaceState(window.history.state, "", pageUrl.pathname + pageUrl.search + pageUrl.hash);
       }
@@ -179,6 +181,18 @@
   var CONTACT_LINK_TOKEN_PARAMETER = "kora_contact_token";
   var CONTACT_LINK_TOKEN_STORAGE_KEY = "kora_contact_token";
   var CONTACT_LINK_TOKEN_PATTERN = /^(?:[A-Za-z0-9]{10}|[A-Za-z0-9_-]{22})$/;
+
+  function redactContactLinkUrl(value) {
+    if (!value) return value;
+    try {
+      var url = new URL(value);
+      if (url.searchParams.has(CONTACT_LINK_TOKEN_PARAMETER)) {
+        url.searchParams.delete(CONTACT_LINK_TOKEN_PARAMETER);
+        return url.toString();
+      }
+    } catch (_e) {}
+    return value;
+  }
 
   function captureContactLinkToken() {
     var urls = [window.location.href];
@@ -394,8 +408,8 @@
     var attribution = {
       sessionId: sessionId,
       startedAt: new Date(now).toISOString(),
-      landingPageUrl: window.location.href,
-      referrer: document.referrer || null
+      landingPageUrl: redactContactLinkUrl(window.location.href),
+      referrer: redactContactLinkUrl(document.referrer || null)
     };
     try {
       sessionStorage.setItem(key, JSON.stringify(attribution));
@@ -610,8 +624,9 @@
       payload.client_event_id = generateUuid();
       payload.occurred_at = new Date().toISOString();
       payload.session_started_at = sessionAttribution.startedAt;
-      payload.landing_page_url = sessionAttribution.landingPageUrl;
-      payload.referrer = sessionAttribution.referrer;
+      payload.page_url = redactContactLinkUrl(payload.page_url);
+      payload.landing_page_url = redactContactLinkUrl(sessionAttribution.landingPageUrl);
+      payload.referrer = redactContactLinkUrl(sessionAttribution.referrer);
       sendTrackingV2(safeJsonStringify(payload), 0, revision);
       return;
     }
@@ -943,7 +958,8 @@
   function sendProductViewIfPossible() {
     if (!trackingAllowed() || !isLikelyProductPage()) return;
 
-    var key = "__kora_pv__" + String(window.location && window.location.href ? window.location.href : "");
+    var pageUrl = window.location && window.location.href ? window.location.href : "";
+    var key = "__kora_pv__" + (trackingV2 ? redactContactLinkUrl(pageUrl) : pageUrl);
     if (getSessionFlag(key) === "1") return;
 
     var rawProduct = tryGetProductFromConfig();
