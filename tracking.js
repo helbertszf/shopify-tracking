@@ -68,7 +68,8 @@
 
   var provider = isNonEmptyString(CONFIG.provider) ? CONFIG.provider : "shopify";
   var source = isNonEmptyString(CONFIG.source) ? CONFIG.source : "shopify_app_embed";
-  var trackingV2 = CONFIG.tracking_version === 2 && provider.toLowerCase() === "shopify";
+  // Publish after the API and checkout pixel are ready on every storefront using this file.
+  var trackingV2 = provider.toLowerCase() === "shopify";
   var V2_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
   // Page type: hoje você manda via data-attribute no root.

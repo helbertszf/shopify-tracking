@@ -17,19 +17,21 @@ function storage(initial = {}) {
   };
 }
 
-function boot({ url, referrer, version, session = storage(), actionStatuses = [] }) {
+function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(), actionStatuses = [] }) {
   const sent = [];
+  const requests = [];
   const listeners = new Map();
   const timers = new Map();
   let timerId = 0;
   const window = {
     __KORA_TRACKER_CONFIG__: {
-      provider: 'shopify', tracking_version: version, backend_url: 'https://api.example',
+      provider, tracking_version: themeVersion, backend_url: 'https://api.example',
       events_path: '/events', shop: { domain: 'example.myshopify.com' },
     },
     location: new URL(url),
     crypto: { randomUUID },
     fetch: async (path, options) => {
+      requests.push(path);
       if (path === 'https://api.example/events') {
         sent.push(options.body);
         const status = actionStatuses.shift() ?? 200;
@@ -59,7 +61,7 @@ function boot({ url, referrer, version, session = storage(), actionStatuses = []
     clearTimeout: id => timers.delete(id),
   });
   return {
-    sent, listeners, window,
+    sent, requests, listeners, window,
     runTimer(delay) {
       const timer = Array.from(timers).find(([, value]) => value.delay === delay);
       assert.ok(timer, `expected timer after ${delay} ms`);
@@ -76,8 +78,9 @@ test('V2 keeps visitor, Shopify alias, session and original attribution across n
   const session = storage({ _kora_sid: sessionId });
   const landing = 'https://store.example/?utm_source=campaign';
   const originalReferrer = 'https://referral.example/';
-  const first = boot({ url: landing, referrer: originalReferrer, version: 2, session });
+  const first = boot({ url: landing, referrer: originalReferrer, session });
   await settle();
+  assert.deepEqual(first.requests, ['/cart.js', 'https://api.example/events']);
   const visit = JSON.parse(first.sent[0]);
   assert.equal(visit.action_type, 'site_visit');
   assert.equal(visit.user_id, 'returning.visitor');
@@ -88,7 +91,7 @@ test('V2 keeps visitor, Shopify alias, session and original attribution across n
   assert.equal(visit.platform, 'shopify');
   assert.equal(visit.source, 'shopify_app_embed');
 
-  const second = boot({ url: 'https://store.example/cart', referrer: landing, version: 2, session });
+  const second = boot({ url: 'https://store.example/cart', referrer: landing, session });
   await settle();
   const cart = JSON.parse(second.sent[0]);
   assert.equal(cart.action_type, 'view_cart');
@@ -102,7 +105,7 @@ test('V2 keeps visitor, Shopify alias, session and original attribution across n
 });
 
 test('V2 never sends storefront begin_checkout, including from fetch interception', async () => {
-  const page = boot({ url: 'https://store.example/', version: 2 });
+  const page = boot({ url: 'https://store.example/' });
   await page.window.fetch('/checkout');
   await settle();
   assert.equal(page.listeners.has('click'), false);
@@ -110,8 +113,8 @@ test('V2 never sends storefront begin_checkout, including from fetch interceptio
   assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
 });
 
-test('legacy still sends one begin_checkout from repeated storefront triggers', async () => {
-  const page = boot({ url: 'https://store.example/' });
+test('a different provider keeps legacy checkout handling without a version request', async () => {
+  const page = boot({ url: 'https://store.example/', provider: 'nuvemshop' });
   page.listeners.get('click')({ target: { closest: () => ({}) } });
   page.listeners.get('submit')({ target: { getAttribute: () => '/checkout' } });
   await page.window.fetch('/checkout');
@@ -122,12 +125,21 @@ test('legacy still sends one begin_checkout from repeated storefront triggers', 
   assert.equal(checkout[0].shop_domain, 'example.myshopify.com');
   assert.equal(checkout[0].tracking_version, undefined);
   assert.equal(checkout[0].client_event_id, undefined);
+  assert.ok(page.requests.every(path => ['/cart.js', 'https://api.example/events', '/checkout'].includes(path)));
+});
+
+test('an older theme configuration already loading this script uses Shopify V2 by default', async () => {
+  const page = boot({ url: 'https://store.example/', provider: 'SHOPIFY', themeVersion: 1 });
+  await settle();
+  assert.deepEqual(page.requests, ['/cart.js', 'https://api.example/events']);
+  assert.equal(JSON.parse(page.sent[0]).tracking_version, 2);
+  assert.equal(page.listeners.has('click'), false);
 });
 
 test('V2 rotates malformed legacy session IDs and retries with the same serialized event', async () => {
   const session = storage({ _kora_sid: 'legacy-session' });
   const page = boot({
-    url: 'https://store.example/', version: 2, session,
+    url: 'https://store.example/', session,
     actionStatuses: [503, new Error('lost response'), 503],
   });
   await settle();
@@ -145,7 +157,7 @@ test('V2 rotates malformed legacy session IDs and retries with the same serializ
 });
 
 test('V2 does not retry a permanent rejection', async () => {
-  const page = boot({ url: 'https://store.example/', version: 2, actionStatuses: [409] });
+  const page = boot({ url: 'https://store.example/', actionStatuses: [409] });
   await settle();
   assert.equal(page.sent.length, 1);
   assert.equal(page.countTimer(1000), 0);
