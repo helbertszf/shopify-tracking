@@ -10,14 +10,15 @@ const sessionId = 'f5ee62fa-4e72-4fc3-9786-40e190d2c72f';
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function storage(initial = {}) {
-  const values = new Map(Object.entries(initial));
-  return {
-    getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, String(value)),
-  };
+  const values = Object.assign(Object.create(null), initial);
+  return Object.defineProperties(values, {
+    getItem: { value: key => values[key] ?? null },
+    setItem: { value: (key, value) => { values[key] = String(value); } },
+    removeItem: { value: key => { delete values[key]; } },
+  });
 }
 
-function boot({ url, referrer, provider = 'shopify', themeVersion, session = storage(),
+function boot({ url, referrer, provider = 'shopify', themeVersion, tenantSlug, recovery, shopDomain = "example.myshopify.com", locks, session = storage(),
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
@@ -27,10 +28,13 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
   let timerId = 0;
   const window = {
     Shopify: shopify,
+    navigator: { locks },
+    addEventListener: (event, handler) => listeners.set(event, handler),
     XMLHttpRequest,
     __KORA_TRACKER_CONFIG__: {
       provider, tracking_version: themeVersion, backend_url: 'https://api.example',
-      events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: 'example.myshopify.com' },
+      events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: shopDomain },
+      tenant_slug: tenantSlug, shopify_cart_recovery: recovery,
     },
     location: new URL(url),
     history: {
@@ -58,7 +62,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, session = sto
     },
   };
   runInNewContext(tracker, {
-    window, URL, localStorage: local, sessionStorage: session,
+    window, URL, Blob, localStorage: local, sessionStorage: session,
     document: {
       readyState: 'complete', referrer,
       cookie: '_kora_uid=returning.visitor; _shopify_y=original-alias',
@@ -374,4 +378,216 @@ test('Shopify strips tokens from outgoing and stored attribution even if history
   assert.equal(page.requestOptions.length, 3);
   assert.ok(page.requestOptions.every(request => request.referrerPolicy === 'strict-origin'));
   assert.doesNotMatch(session.getItem('_kora_sid:attribution:v2'), /kora_contact_token/);
+});
+
+const pilot = { tenantSlug: 'vilmamirian', shopDomain: 'vilma.myshopify.com', recovery: true };
+const store = 'https://store.example';
+
+function cart(token = 'cart-token-1', quantity = 1) {
+  return {
+    token: token ? token + '?key=private-cart-secret' : null,
+    total_price: quantity * 3000,
+    item_count: quantity,
+    currency: 'BRL',
+    items: quantity ? [{
+      product_id: 12, variant_id: 34, title: 'Bolsa', quantity,
+      final_price: 3000, final_line_price: quantity * 3000,
+      url: '/products/bolsa?variant=34&secret=redact',
+      image: 'https://cdn.example/bolsa.jpg?secret=redact',
+    }] : [],
+  };
+}
+
+function bootPilot(options = {}) {
+  const snapshots = [];
+  const visits = [];
+  let currentCart = cart();
+  const {
+    snapshotStatuses = [], acknowledge = true, url = store + '/products/bolsa',
+    cartResponse, ...settings
+  } = options;
+  const page = boot({
+    ...pilot, ...settings, url,
+    fetchOverride(path, init) {
+      if (String(path).endsWith('/cart.js')) {
+        const special = cartResponse?.(path, init);
+        if (special) return special;
+        const result = currentCart;
+        return { ok: true, json: async () => result };
+      }
+      if (path === 'https://api.example/events') {
+        const event = JSON.parse(init.body);
+        if (event.action_type !== 'shopify_cart_snapshot') {
+          visits.push(event);
+          return { ok: true, status: 200 };
+        }
+        snapshots.push({ event, body: init.body, referrerPolicy: init.referrerPolicy });
+        const status = snapshotStatuses.shift() ?? 204;
+        return {
+          ok: status === 204, status,
+          headers: { get: name => name === 'X-Kora-Cart-Observation' && acknowledge ? event.client_event_id : null },
+        };
+      }
+      if (String(path?.url ?? path).includes('/cart/')) {
+        return { ok: true, clone: () => ({ json: async () => ({ items: [] }) }) };
+      }
+    },
+  });
+  return {
+    ...page, snapshots, visits, setCart: value => { currentCart = value; },
+    async readCart(delay = 75) {
+      page.runTimer(delay);
+      await settle();
+    },
+  };
+}
+
+test('the cart pilot requires explicit opt-in for Vilma and a permanent Shopify domain', async () => {
+  for (const settings of [
+    { recovery: undefined }, { recovery: 'true' }, { tenantSlug: 'pacco' },
+    { shopDomain: 'other.example' }, { provider: 'nuvemshop' },
+  ]) {
+    const page = bootPilot(settings);
+    await settle();
+    assert.equal(page.countTimer(75), 0);
+    assert.equal(page.listeners.has('pageshow'), false);
+    assert.equal(page.snapshots.length, 0);
+  }
+});
+
+test('the Vilma pilot uses the visit identity without V2 and removes URL and cart secrets', async () => {
+  const page = bootPilot({
+    url: store + '/products/bolsa?kora_contact_token=AbC123dEfG',
+    themeVersion: 1,
+    session: storage({ _kora_sid: sessionId }),
+    shopify: {
+      routes: { root: '/pt/' },
+      customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true },
+    },
+  });
+  await page.readCart();
+  const visit = page.visits.find(event => event.action_type === 'site_visit');
+  const [{ event, body, referrerPolicy }] = page.snapshots;
+  assert.equal(visit.tracking_version, undefined);
+  assert.equal(event.tracking_version, undefined);
+  assert.equal(event.tracking_proof, undefined);
+  assert.equal(event.shop_domain, pilot.shopDomain);
+  assert.equal(event.user_id, visit.user_id);
+  assert.equal(event.session_id, visit.session_id);
+  assert.equal(event.session_id, sessionId);
+  assert.equal(event.page_url, store + '/');
+  assert.equal(event.cart_snapshot.cart_token, 'cart-token-1');
+  assert.equal(event.cart_snapshot.items[0].url, store + '/products/bolsa?variant=34');
+  assert.equal(event.cart_snapshot.items[0].line_price, 3000);
+  assert.equal(referrerPolicy, 'strict-origin');
+  assert.ok(page.requests.includes('/pt/cart.js'));
+  assert.doesNotMatch(body, /secret|AbC123dEfG/);
+});
+
+test('once V2 is selected, storefront checkout marks the cart without duplicating the pixel event', async () => {
+  const page = bootPilot({ themeVersion: 2 });
+  await page.readCart();
+  await page.window.fetch('https://different.example/checkout');
+  const submit = page.listeners.get('submit');
+  submit({ target: { getAttribute: () => 'https://different.example/cart' }, submitter: { name: 'checkout' } });
+  assert.equal(page.snapshots.length, 1);
+
+  submit({ target: { getAttribute: () => '/cart' }, submitter: { name: 'checkout' } });
+  await page.window.fetch('/checkout');
+  await settle();
+  assert.equal(page.visits[0].tracking_version, 2);
+  assert.ok(page.visits.every(event => event.action_type !== 'begin_checkout'));
+  assert.equal(page.snapshots.length, 2);
+  assert.equal(page.snapshots[1].event.checkout_started, true);
+  assert.equal(page.snapshots[1].event.cart_snapshot.cart_token, 'cart-token-1');
+  assert.equal(page.snapshots[1].event.session_id, page.visits[0].session_id);
+});
+
+test('a successful cart mutation retires a rotated token and clears a cart whose token disappears', async () => {
+  const page = bootPilot();
+  await page.readCart();
+  page.setCart(cart('cart-token-2', 2));
+  await page.window.fetch({ url: store + '/pt/cart/change.js', method: 'POST' });
+  await page.readCart();
+  page.setCart(cart(null, 0));
+  await page.window.fetch('/cart/clear.js', { method: 'POST' });
+  await page.readCart();
+  assert.deepEqual(page.snapshots.map(({ event }) => [
+    event.cart_snapshot.cart_token, event.cart_snapshot.total_price,
+  ]), [['cart-token-1', 3000], ['cart-token-1', 0], ['cart-token-2', 6000], ['cart-token-2', 0]]);
+  assert.equal(new Set(page.snapshots.map(({ event }) => event.client_event_id)).size, 4);
+});
+
+test('a snapshot retries with the same body after an unconfirmed visit and a transient failure', async () => {
+  const page = bootPilot({ snapshotStatuses: [409, 503, 204] });
+  await page.readCart();
+  await page.readCart(500);
+  await page.readCart(2000);
+  assert.equal(page.snapshots.length, 3);
+  assert.equal(new Set(page.snapshots.map(({ body }) => body)).size, 1);
+});
+
+test('a restored page reuses only an acknowledged snapshot with no intervening cart observation', async () => {
+  const locks = { request: async (_name, update) => update() };
+  const local = storage();
+  const session = storage({ _kora_sid: sessionId });
+  const original = bootPilot({ locks, local, session });
+  await original.readCart();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  original.listeners.get('pageshow')({ persisted: true });
+  await original.readCart();
+  assert.equal(original.snapshots.length, 1);
+
+  const otherTab = bootPilot({ locks, local });
+  otherTab.setCart(cart('cart-token-1', 2));
+  await otherTab.readCart();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  original.listeners.get('pageshow')({ persisted: true });
+  await original.readCart();
+  assert.equal(original.snapshots.length, 2);
+
+  const unacknowledged = bootPilot({ locks, acknowledge: false });
+  await unacknowledged.readCart();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  unacknowledged.listeners.get('pageshow')({ persisted: true });
+  await unacknowledged.readCart();
+  assert.equal(unacknowledged.snapshots.length, 2);
+});
+
+test('revocation discards an in-flight cart read and a retry even after the shopper consents again', async () => {
+  let allowed = false;
+  let blocker;
+  let deferCartRead = true;
+  const page = bootPilot({
+    shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => allowed } },
+    snapshotStatuses: [503],
+    cartResponse(path, init) {
+      if (deferCartRead && init.cache === 'no-store') return new Promise(resolve => { blocker = resolve; });
+    },
+  });
+  assert.deepEqual(page.requests, []);
+  function consent(value) {
+    allowed = value;
+    page.listeners.get('visitorConsentCollected')();
+  }
+  consent(true);
+  await page.readCart();
+  assert.equal(typeof blocker, 'function');
+  consent(false);
+  consent(true);
+  blocker({ ok: true, json: async () => cart('old-cart-token') });
+  await settle();
+  assert.equal(page.snapshots.length, 0);
+
+  deferCartRead = false;
+  await page.readCart();
+  assert.equal(page.snapshots.length, 1);
+  const beforeRevocation = page.snapshots[0].event.client_event_id;
+  consent(false);
+  consent(true);
+  await page.readCart(500);
+  assert.equal(page.snapshots.length, 1);
+  await page.readCart();
+  assert.equal(page.snapshots.length, 2);
+  assert.notEqual(page.snapshots[1].event.client_event_id, beforeRevocation);
 });
