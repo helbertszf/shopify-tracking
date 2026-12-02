@@ -19,7 +19,18 @@
   var CONFIG = window.__KORA_TRACKER_CONFIG__ || {};
   var provider = typeof CONFIG.provider === "string" && CONFIG.provider.trim()
     ? CONFIG.provider : "shopify";
-  var trackingV2 = provider.toLowerCase() === "shopify";
+  var storefrontHostname = window.location.hostname.toLowerCase().replace(/^www\./, "");
+  var sharedV2Storefronts = [
+    "alastra.com.br", "anasatelie.com.br", "brunaerler.com.br", "bottegavera.com.br",
+    "callmyclassics.com.br", "circletime.com.br", "fiezzo.com", "floravieonline.com.br",
+    "jubijufinas.com.br", "lindaflormodafeminina.com.br", "loibrasil.com.br", "useluminus.com.br",
+    "lojalunaire.com", "paccostore.com.br", "reginasarkis.com.br", "sleepo.com.br",
+    "somosplus.com.br", "svarts.com.br", "vilmamirian.com.br"
+  ];
+  var sharedStorefrontV2 = sharedV2Storefronts.indexOf(storefrontHostname) !== -1;
+  var trackingV2 = provider.toLowerCase() === "shopify" && (sharedStorefrontV2 || CONFIG.tracking_version === 2);
+  // Keep the storefront checkout marker until the checkout pixel completes its own cutover.
+  var checkoutByPixel = trackingV2 && (!sharedStorefrontV2 || storefrontHostname === "paccostore.com.br");
   var started = false;
   var previouslyAllowed = false;
   var consentRevision = 0;
@@ -55,7 +66,7 @@
     previouslyAllowed = true;
     var linkToken = initialLinkToken;
     initialLinkToken = null;
-    resumeTracker = startTracker(CONFIG, provider, trackingV2, permittedConsentRevision, linkToken);
+    resumeTracker = startTracker(CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken);
   }
 
   function permittedConsentRevision() {
@@ -88,7 +99,7 @@
     }
   }
   startIfAllowed();
-})(function (CONFIG, provider, trackingV2, permittedConsentRevision, linkToken) {
+})(function (CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken) {
   "use strict";
 
   function trackingAllowed() {
@@ -617,7 +628,7 @@
       }
     }
 
-    if (trackingV2) {
+    if (trackingV2 && actionType !== "begin_checkout") {
       payload.tracking_version = 2;
       payload.platform = "shopify";
       payload.source = "shopify_app_embed";
@@ -632,9 +643,17 @@
       return;
     }
 
+    if (trackingV2) {
+      payload.provider = "shopify";
+      payload.source = "shopify_app_embed";
+      payload.shop_domain = window.location.hostname;
+      payload.page_url = redactContactLinkUrl(payload.page_url);
+      payload.referrer = redactContactLinkUrl(payload.referrer);
+    }
     try {
       fetch(eventsUrl, {
         method: "POST",
+        referrerPolicy: trackingV2 ? "strict-origin" : undefined,
         headers: { "Content-Type": "application/json" },
         body: safeJsonStringify(payload),
         keepalive: true
@@ -1034,8 +1053,7 @@
   // 11) begin_checkout (1x por sessão)
   // ============================================================
   function sendBeginCheckoutOnce(extra) {
-    // In V2 the checkout pixel handles the Shopify checkout_started event.
-    if (trackingV2) return;
+    if (checkoutByPixel || !trackingAllowed()) return;
     if (getSessionFlag(BEGIN_CHECKOUT_SENT_KEY) === "1") return;
 
     var payload = extra && typeof extra === "object" ? extra : {};
@@ -1293,7 +1311,7 @@
       // 4) interceptores e listeners
       installFetchInterceptor();
       installXmlHttpRequestInterceptor();
-      if (!trackingV2) attachBeginCheckoutListeners();
+      if (!checkoutByPixel) attachBeginCheckoutListeners();
 
       console.log("[KoraTracker] Storefront tracking inicializado.", {
         shop_domain: shopDomain,
