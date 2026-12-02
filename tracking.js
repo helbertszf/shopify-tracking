@@ -648,7 +648,10 @@
       payload.source = "shopify_app_embed";
       payload.shop_domain = window.location.hostname;
       payload.page_url = redactContactLinkUrl(payload.page_url);
-      payload.referrer = redactContactLinkUrl(payload.referrer);
+      payload.preserve_session_attribution = true;
+      payload.session_started_at = sessionAttribution.startedAt;
+      payload.landing_page_url = redactContactLinkUrl(sessionAttribution.landingPageUrl);
+      payload.referrer = redactContactLinkUrl(sessionAttribution.referrer);
     }
     try {
       fetch(eventsUrl, {

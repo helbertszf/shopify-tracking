@@ -129,8 +129,14 @@ test('a store with a migrated pixel never sends storefront begin_checkout', asyn
 test('an eligible storefront with a legacy pixel keeps one checkout marker under V2 consent', async () => {
   let marketingAllowed = true;
   const page = boot({
-    url: 'https://www.svarts.com.br/?kora_contact_token=Ab123Cd456',
-    referrer: 'https://www.svarts.com.br/?kora_contact_token=Ab123Cd456',
+    url: 'https://www.svarts.com.br/cart?kora_contact_token=Ab123Cd456',
+    referrer: 'https://referral.example/?kora_contact_token=Ab123Cd456',
+    session: storage({ _kora_sid: sessionId, '_kora_sid:attribution:v2': JSON.stringify({
+      sessionId,
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+      landingPageUrl: 'https://www.svarts.com.br/?utm_source=campaign',
+      referrer: 'https://referral.example/?kora_contact_token=Ab123Cd456',
+    }) }),
     shopify: { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => marketingAllowed } },
   });
   marketingAllowed = false;
@@ -150,6 +156,10 @@ test('an eligible storefront with a legacy pixel keeps one checkout marker under
   assert.equal(checkout[0].source, 'shopify_app_embed');
   assert.equal(checkout[0].shop_domain, 'www.svarts.com.br');
   assert.equal(checkout[0].session_id, visit.session_id);
+  assert.equal(checkout[0].preserve_session_attribution, true);
+  assert.equal(checkout[0].session_started_at, visit.session_started_at);
+  assert.equal(checkout[0].landing_page_url, 'https://www.svarts.com.br/?utm_source=campaign');
+  assert.equal(checkout[0].referrer, 'https://referral.example/');
   assert.equal(checkout[0].shopify_client_id, visit.shopify_client_id);
   assert.equal(checkout[0].tracking_version, undefined);
   assert.equal(checkout[0].client_event_id, undefined);
