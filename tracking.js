@@ -1065,11 +1065,11 @@
     return { cart_value: cartInfo.cart_value, items_count: cartInfo.items_count };
   }
 
-  function registerRecoveryVisit(revision, cartJson) {
-    if (recoveryVisitRequest?.revision === revision) return recoveryVisitRequest.promise;
+  function registerRecoveryVisit(revision, cartJson, repair) {
+    if (!repair && recoveryVisitRequest?.revision === revision) return recoveryVisitRequest.ready;
     var request = { revision: revision };
     recoveryVisitRequest = request;
-    request.promise = Promise.resolve(cartJson).then(function (cart) {
+    var response = Promise.resolve(cartJson).then(function (cart) {
       if (sameConsent(revision)) return sendEvent("site_visit", visitCartFields(cart));
     }).then(function (response) {
       if (sameConsent(revision) && response?.status === 200) {
@@ -1079,7 +1079,16 @@
     }).finally(function () {
       if (recoveryVisitRequest === request) recoveryVisitRequest = null;
     });
-    return request.promise;
+    request.ready = new Promise(function (resolve) {
+      // Let a slow visit register first without tying cart updates to its network lifetime.
+      var deadline = setTimeout(resolve, 1500);
+      function finish() {
+        clearTimeout(deadline);
+        resolve();
+      }
+      response.then(finish, finish);
+    });
+    return request.ready;
   }
 
   async function repairUnconfirmedRecoveryVisit(response, snapshot, revision) {
@@ -1088,7 +1097,7 @@
     try { rejection = await response.json(); } catch (_e) { return; }
     if (!sameConsent(revision) || rejection?.code !== "SHOPIFY_CART_SESSION_UNCONFIRMED" ||
         recoveryVisitRepairRevision === revision) return;
-    if (recoveryVisitRequest?.revision === revision) await recoveryVisitRequest.promise;
+    if (recoveryVisitRequest?.revision === revision) await recoveryVisitRequest.ready;
     if (!sameConsent(revision) || recoveryVisitConfirmedRevision === revision ||
         recoveryVisitRepairRevision === revision) return;
 
@@ -1096,13 +1105,13 @@
     await registerRecoveryVisit(revision, {
       total_price: snapshot.total_price,
       item_count: snapshot.items.reduce(function (count, item) { return count + item.quantity; }, 0)
-    });
+    }, true);
   }
 
   function sendSiteVisitOnce(cartJson) {
     var revision = permittedConsentRevision();
     if (revision === null || getSessionFlag(SITE_VISIT_SENT_KEY) === "1") return;
-    if (siteVisitRevision === revision) return recoveryVisitRequest?.promise;
+    if (siteVisitRevision === revision) return recoveryVisitRequest?.ready;
     siteVisitRevision = revision;
 
     if (cartRecoveryEnabled) {

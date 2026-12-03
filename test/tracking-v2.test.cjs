@@ -453,7 +453,7 @@ function bootPilot(options = {}) {
   const sentActions = [];
   let currentCart = cart();
   const {
-    snapshotStatuses = [], visitStatuses = [], acknowledge = true, url = store + '/products/bolsa',
+    snapshotStatuses = [], visitStatuses = [], visitResponse, acknowledge = true, url = store + '/products/bolsa',
     cartResponse, mutationStatus = 200, ...settings
   } = options;
   const page = boot({
@@ -471,6 +471,10 @@ function bootPilot(options = {}) {
         if (event.action_type !== 'shopify_cart_snapshot') {
           visits.push(event);
           const status = event.action_type === 'site_visit' ? visitStatuses.shift() ?? 200 : 200;
+          if (event.action_type === 'site_visit') {
+            const special = visitResponse?.(event);
+            if (special) return special;
+          }
           return { ok: status === 200, status };
         }
         snapshots.push({ event, body: init.body, referrerPolicy: init.referrerPolicy, keepalive: init.keepalive });
@@ -701,6 +705,22 @@ test('the first unconfirmed cart repairs a failed V2 visit, then retries the sam
   await page.readCart(500);
   assert.equal(page.snapshots.length, 2);
   assert.equal(page.snapshots[1].body, page.snapshots[0].body);
+});
+
+test('a stalled V2 visit cannot indefinitely block a snapshot or its session repair', async () => {
+  let attempts = 0;
+  const page = bootPilot({
+    snapshotStatuses: [409, 204],
+    visitResponse: () => ++attempts === 1 ? new Promise(() => {}) : null,
+  });
+  await page.readCart();
+  assert.deepEqual(page.sentActions, ['site_visit']);
+  await page.readCart(1500);
+  assert.deepEqual(page.sentActions, ['site_visit', 'shopify_cart_snapshot', 'site_visit']);
+  assert.equal(page.visits[0].client_event_id, page.visits[1].client_event_id);
+  await page.readCart(500);
+  assert.equal(page.snapshots.length, 2);
+  assert.equal(page.snapshots[0].body, page.snapshots[1].body);
 });
 
 test('a large acknowledged cart emits a small keepalive checkout marker', async () => {
