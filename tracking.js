@@ -31,10 +31,17 @@
   var trackingV2 = provider.toLowerCase() === "shopify" && (sharedStorefrontV2 || CONFIG.tracking_version === 2);
   // Keep the storefront checkout marker until the checkout pixel completes its own cutover.
   var checkoutByPixel = trackingV2 && (!sharedStorefrontV2 || storefrontHostname === "paccostore.com.br");
+  // This list is independent of the V2 rollout and is updated as stores are verified for recovery.
+  var sharedCartRecoveryStorefronts = [];
+  var recoveryRequested = CONFIG.shopify_cart_recovery === true ||
+    (CONFIG.shopify_cart_recovery == null && sharedCartRecoveryStorefronts.includes(storefrontHostname));
+  var recoveryShopDomain = typeof CONFIG.shop?.domain === "string" ? CONFIG.shop.domain.trim().toLowerCase() : "";
+  var cartRecoveryEnabled = trackingV2 && recoveryRequested &&
+    /^[a-z0-9][a-z0-9-]*[.]myshopify[.]com$/.test(recoveryShopDomain);
   var started = false;
   var previouslyAllowed = false;
   var consentRevision = 0;
-  var resumeTracker;
+  var tracker;
   var initialLinkToken = null;
   if (trackingV2) {
     try {
@@ -66,7 +73,7 @@
     previouslyAllowed = true;
     var linkToken = initialLinkToken;
     initialLinkToken = null;
-    resumeTracker = startTracker(CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken);
+    tracker = startTracker(CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken, cartRecoveryEnabled, recoveryShopDomain);
   }
 
   function permittedConsentRevision() {
@@ -75,13 +82,16 @@
 
   function onConsentChange() {
     if (!trackingAllowed()) {
-      if (previouslyAllowed) consentRevision++;
+      if (previouslyAllowed) {
+        consentRevision++;
+        if (cartRecoveryEnabled) tracker?.resetCartRecovery();
+      }
       previouslyAllowed = false;
     } else if (!started) {
       startIfAllowed();
     } else if (!previouslyAllowed) {
       previouslyAllowed = true;
-      resumeTracker();
+      tracker?.sendInitialEvents();
     }
   }
 
@@ -99,7 +109,7 @@
     }
   }
   startIfAllowed();
-})(function (CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken) {
+})(function (CONFIG, provider, trackingV2, checkoutByPixel, permittedConsentRevision, linkToken, cartRecoveryEnabled, recoveryShopDomain) {
   "use strict";
 
   function trackingAllowed() {
@@ -639,8 +649,12 @@
       payload.page_url = redactContactLinkUrl(payload.page_url);
       payload.landing_page_url = redactContactLinkUrl(sessionAttribution.landingPageUrl);
       payload.referrer = redactContactLinkUrl(sessionAttribution.referrer);
-      sendTrackingV2(safeJsonStringify(payload), 0, revision);
-      return;
+      var body = safeJsonStringify(payload);
+      if (cartRecoveryEnabled && actionType === "site_visit") {
+        if (!recoveryVisitV2Body) recoveryVisitV2Body = body;
+        body = recoveryVisitV2Body;
+      }
+      return sendTrackingV2(body, 0, revision);
     }
 
     if (trackingV2) {
@@ -654,7 +668,7 @@
       payload.referrer = redactContactLinkUrl(sessionAttribution.referrer);
     }
     try {
-      fetch(eventsUrl, {
+      return fetch(eventsUrl, {
         method: "POST",
         referrerPolicy: trackingV2 ? "strict-origin" : undefined,
         headers: { "Content-Type": "application/json" },
@@ -673,22 +687,27 @@
 
     function retry() {
       if (attempt < 2) {
-        setTimeout(function () { sendTrackingV2(body, attempt + 1, revision); }, 1000 * Math.pow(2, attempt));
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            resolve(sendTrackingV2(body, attempt + 1, revision));
+          }, 1000 * Math.pow(2, attempt));
+        });
       }
     }
 
     try {
-      fetch(eventsUrl, {
+      return fetch(eventsUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: body,
         referrerPolicy: "strict-origin",
         keepalive: true
       }).then(function (response) {
-        if (response.status === 408 || response.status === 429 || response.status >= 500) retry();
+        if (response.status === 408 || response.status === 429 || response.status >= 500) return retry();
+        return response;
       }, retry);
     } catch (_e) {
-      retry();
+      return retry();
     }
   }
 
@@ -706,7 +725,8 @@
   function setSessionFlag(key, value) {
     try {
       sessionStorage.setItem(key, value);
-    } catch (_e) {}
+      return true;
+    } catch (_e) { return false; }
   }
 
   var SITE_VISIT_SENT_KEY = "__kora_site_visit_sent__";
@@ -716,7 +736,37 @@
   // ============================================================
   // 7) Cart helpers
   // ============================================================
-  function fetchCartJson(timeoutMs) {
+  function storefrontUrl(value) {
+    try {
+      var url = new URL(value, window.location.href);
+      return url.origin === window.location.origin ? url : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function storefrontCheckoutUrl(value) {
+    var url = storefrontUrl(value);
+    return !!url && /\/checkouts?(?:\/|$)/.test(url.pathname);
+  }
+
+  function getCartJsonUrl() {
+    var root = window.Shopify && window.Shopify.routes && window.Shopify.routes.root;
+    var localized = typeof root === "string" && root.endsWith("/") && storefrontUrl(root + "cart.js");
+    return localized ? localized.pathname : "/cart.js";
+  }
+
+  function cartMutation(value, method) {
+    var url = storefrontUrl(value);
+    if (!url) return null;
+    var action = /\/cart\/(add|change|update|clear)(?:\.js)?\/?$/.exec(url.pathname);
+    var verb = String(method || "GET").toUpperCase();
+    if (action && (verb === "POST" || (verb === "GET" && action[1] === "change"))) return action[1];
+    if (verb === "POST" && /\/cart\/?$/.test(url.pathname)) return "update";
+    return null;
+  }
+
+  function fetchCartJson(timeoutMs, fresh) {
     return new Promise(function (resolve) {
       var done = false;
 
@@ -731,10 +781,11 @@
       }, typeof timeoutMs === "number" ? timeoutMs : 2500);
 
       try {
-        fetch("/cart.js", {
+        fetch(fresh ? getCartJsonUrl() : "/cart.js", {
           method: "GET",
           headers: { Accept: "application/json" },
           credentials: "same-origin",
+          cache: fresh ? "no-store" : undefined,
           referrerPolicy: trackingV2 ? "strict-origin" : undefined
         })
           .then(function (r) {
@@ -1004,19 +1055,63 @@
   // 9) site_visit (1x por sessão)
   // ============================================================
   var siteVisitRevision = null;
+  var recoveryVisitRequest = null;
+  var recoveryVisitRepairRevision = null;
+  var recoveryVisitConfirmedRevision = null;
+  var recoveryVisitV2Body = null;
+
+  function visitCartFields(cartJson) {
+    var cartInfo = normalizeCartForEvent(cartJson);
+    return { cart_value: cartInfo.cart_value, items_count: cartInfo.items_count };
+  }
+
+  function registerRecoveryVisit(revision, cartJson) {
+    if (recoveryVisitRequest?.revision === revision) return recoveryVisitRequest.promise;
+    var request = { revision: revision };
+    recoveryVisitRequest = request;
+    request.promise = Promise.resolve(cartJson).then(function (cart) {
+      if (sameConsent(revision)) return sendEvent("site_visit", visitCartFields(cart));
+    }).then(function (response) {
+      if (sameConsent(revision) && response?.status === 200) {
+        recoveryVisitConfirmedRevision = revision;
+        setSessionFlag(SITE_VISIT_SENT_KEY, "1");
+      }
+    }).finally(function () {
+      if (recoveryVisitRequest === request) recoveryVisitRequest = null;
+    });
+    return request.promise;
+  }
+
+  async function repairUnconfirmedRecoveryVisit(response, snapshot, revision) {
+    if (response?.status !== 409 || !sameConsent(revision) || recoveryVisitRepairRevision === revision) return;
+    var rejection;
+    try { rejection = await response.json(); } catch (_e) { return; }
+    if (!sameConsent(revision) || rejection?.code !== "SHOPIFY_CART_SESSION_UNCONFIRMED" ||
+        recoveryVisitRepairRevision === revision) return;
+    if (recoveryVisitRequest?.revision === revision) await recoveryVisitRequest.promise;
+    if (!sameConsent(revision) || recoveryVisitConfirmedRevision === revision ||
+        recoveryVisitRepairRevision === revision) return;
+
+    recoveryVisitRepairRevision = revision;
+    await registerRecoveryVisit(revision, {
+      total_price: snapshot.total_price,
+      item_count: snapshot.items.reduce(function (count, item) { return count + item.quantity; }, 0)
+    });
+  }
 
   function sendSiteVisitOnce() {
     var revision = permittedConsentRevision();
     if (revision === null || siteVisitRevision === revision || getSessionFlag(SITE_VISIT_SENT_KEY) === "1") return;
     siteVisitRevision = revision;
 
-    fetchCartJson(2000).then(function (cartJson) {
+    var cart = fetchCartJson(2000);
+    if (cartRecoveryEnabled) {
+      registerRecoveryVisit(revision, cart);
+      return;
+    }
+    cart.then(function (cartJson) {
       if (!sameConsent(revision)) return;
-      var cartInfo = normalizeCartForEvent(cartJson);
-      sendEvent("site_visit", {
-        cart_value: cartInfo.cart_value,
-        items_count: cartInfo.items_count
-      });
+      sendEvent("site_visit", visitCartFields(cartJson));
       setSessionFlag(SITE_VISIT_SENT_KEY, "1");
     });
   }
@@ -1055,8 +1150,10 @@
   // ============================================================
   // 11) begin_checkout (1x por sessão)
   // ============================================================
-  function sendBeginCheckoutOnce(extra) {
-    if (checkoutByPixel || !trackingAllowed()) return;
+  function sendBeginCheckoutOnce(extra, sameStorefront) {
+    if (!trackingAllowed()) return;
+    if (cartRecoveryEnabled && sameStorefront) queueCheckoutIntent();
+    if (checkoutByPixel) return;
     if (getSessionFlag(BEGIN_CHECKOUT_SENT_KEY) === "1") return;
 
     var payload = extra && typeof extra === "object" ? extra : {};
@@ -1081,7 +1178,8 @@
 
             if (!el) return;
 
-            sendBeginCheckoutOnce({ trigger: "click" });
+            var href = el.getAttribute && el.getAttribute("href");
+            sendBeginCheckoutOnce({ trigger: "click" }, !href || storefrontCheckoutUrl(href));
           } catch (_e) {}
         },
         true
@@ -1099,8 +1197,10 @@
               action = form.getAttribute("action") || "";
             } catch (_e) {}
 
-            if (typeof action === "string" && action.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "form_submit" });
+            var checkoutButton = cartRecoveryEnabled && ev.submitter && ev.submitter.name === "checkout";
+            if (action.indexOf("/checkout") !== -1 || checkoutButton) {
+              var sameStorefront = checkoutButton ? !action || !!storefrontUrl(action) : storefrontCheckoutUrl(action);
+              sendBeginCheckoutOnce({ trigger: "form_submit" }, sameStorefront);
             }
           } catch (_e) {}
         },
@@ -1112,7 +1212,7 @@
         window.location.assign = function (url) {
           try {
             if (typeof url === "string" && url.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "location_assign" });
+              sendBeginCheckoutOnce({ trigger: "location_assign" }, storefrontCheckoutUrl(url));
             }
           } catch (_e) {}
           return originalAssign.apply(window.location, arguments);
@@ -1124,7 +1224,7 @@
         window.location.replace = function (url) {
           try {
             if (typeof url === "string" && url.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "location_replace" });
+              sendBeginCheckoutOnce({ trigger: "location_replace" }, storefrontCheckoutUrl(url));
             }
           } catch (_e) {}
           return originalReplace.apply(window.location, arguments);
@@ -1197,12 +1297,17 @@
         var revision = permittedConsentRevision();
         var url = "";
         try {
-          url = args && args[0] ? String(args[0]) : "";
+          url = args[0] ? String((cartRecoveryEnabled && args[0].url) || args[0]) : "";
         } catch (_e) {}
 
         return originalFetch.apply(this, args).then(function (response) {
           if (!sameConsent(revision)) return response;
           try {
+            var mutation = cartRecoveryEnabled && cartMutation(url, args[1]?.method || args[0]?.method);
+            // Shopify may add the available stock while rejecting the full quantity.
+            if (mutation && (response.ok || response.status === 422)) {
+              queueCartSnapshot(true);
+            }
             if (url.indexOf("/cart/add") !== -1) {
               var clone = response.clone();
               clone
@@ -1218,7 +1323,7 @@
             }
 
             if (url.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "fetch_checkout" });
+              sendBeginCheckoutOnce({ trigger: "fetch_checkout" }, response.ok && storefrontCheckoutUrl(url));
             }
           } catch (_e) {}
 
@@ -1239,6 +1344,7 @@
       function XhrProxy() {
         var xhr = new OriginalXHR();
         var requestUrl = "";
+        var requestMethod;
         var revision = null;
         var originalSend = xhr.send;
         xhr.send = function () {
@@ -1248,6 +1354,7 @@
 
         var originalOpen = xhr.open;
         xhr.open = function (method, url) {
+          requestMethod = method;
           try {
             requestUrl = typeof url === "string" ? url : String(url);
           } catch (_e) {
@@ -1260,6 +1367,11 @@
           try {
             if (!requestUrl || !sameConsent(revision)) return;
 
+            var succeeded = xhr.status >= 200 && xhr.status < 300;
+            var mutation = cartRecoveryEnabled && cartMutation(requestUrl, requestMethod);
+            if (mutation && (succeeded || xhr.status === 422)) {
+              queueCartSnapshot(true);
+            }
             if (requestUrl.indexOf("/cart/add") !== -1) {
               var text = xhr.responseText;
               if (!isNonEmptyString(text)) return;
@@ -1278,7 +1390,7 @@
             }
 
             if (requestUrl.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "xhr_checkout" });
+              sendBeginCheckoutOnce({ trigger: "xhr_checkout" }, succeeded && storefrontCheckoutUrl(requestUrl));
             }
           } catch (_e) {}
         });
@@ -1290,6 +1402,595 @@
     } catch (e) {
       console.error("[KoraTracker] Erro installXmlHttpRequestInterceptor:", e);
     }
+  }
+
+  // ============================================================
+  // Shopify cart recovery (Vilma Mirian opt-in)
+  // ============================================================
+  var cartReadInFlight = false;
+  var cartReadGeneration = 0;
+  var cartReadPending = false;
+  var cartReadAfterMutation = false;
+  var cartReadTimer = null;
+  var lastCartSnapshot = null;
+  var lastCartObservation = 0;
+  var lastSnapshotSignature = null;
+  var lastCheckoutCartToken = null;
+  var lastCheckoutIntentAt = 0;
+  var checkoutPendingAt = 0;
+  var cartObservationEvents = {};
+  var cartTokenStorageKey = "__kora_cart_token__:" + recoveryShopDomain + ":" + userId + ":" + sessionId;
+  var priorCartToken = null;
+  var cartTokenObservedAt = 0;
+  var checkoutCartCurrency = null;
+  var loadedCartTokenState;
+  var pendingCartRetirements = [];
+  var retirementReplayTimer = null;
+  var retirementReplayDelay = 30000;
+  var MAX_PENDING_CART_RETIREMENTS = 32;
+  var CART_RETIREMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  var CART_CONFIRMATION_MAX_AGE_MS = 5 * 60 * 1000;
+  var CART_READ_INTENT_MAX_AGE_MS = 5000;
+  // Leave space below the server's five-minute tolerance for clock skew.
+  var CART_CLOCK_FUTURE_LIMIT_MS = 60000;
+  var MAX_STORAGE_KEYS_FOR_CART_DEDUP = 500;
+  var MAX_STORED_CART_SIGNATURE_LENGTH = 8192;
+  var cartObservationMarkerKey = "__kora_cart_observation__:" + JSON.stringify([recoveryShopDomain, eventsUrl]);
+  var cartCacheGenerationKey = cartObservationMarkerKey + ":generation";
+  var cartReadIntentKeyPrefix = cartObservationMarkerKey + ":pending:";
+  var cartPublicationKeyPrefix = cartObservationMarkerKey + ":published:";
+
+  function opaqueCartToken(value) {
+    if (typeof value !== "string") return null;
+    var token = value.split("?")[0];
+    return /^[A-Za-z0-9._:+/=-]{8,255}$/.test(token) ? token : null;
+  }
+
+  function currentCartRetirement(event) {
+    return event && typeof event.token === "string" && opaqueCartToken(event.token) === event.token && /^[A-Z]{3}$/.test(event.currency) &&
+      typeof event.eventId === "string" && /^[0-9a-f-]{36}$/i.test(event.eventId) &&
+      Date.parse(event.occurredAt) > Date.now() - CART_RETIREMENT_MAX_AGE_MS &&
+      Date.parse(event.occurredAt) <= Date.now() + 300000;
+  }
+
+  function readCartTokenState() {
+    var saved = getSessionFlag(cartTokenStorageKey);
+    if (saved === loadedCartTokenState) return;
+    loadedCartTokenState = saved;
+    var previousObservation = cartTokenObservedAt;
+    cartTokenObservedAt = 0;
+    checkoutCartCurrency = null;
+    // Existing pages may have only the old token in sessionStorage.
+    priorCartToken = opaqueCartToken(saved);
+    pendingCartRetirements = [];
+    if (!saved || priorCartToken) return;
+    try {
+      var state = JSON.parse(saved);
+      priorCartToken = opaqueCartToken(state.token);
+      cartTokenObservedAt = Date.parse(state.observedAt) || 0;
+      checkoutCartCurrency = typeof state.checkoutCurrency === "string" && /^[A-Z]{3}$/.test(state.checkoutCurrency)
+        ? state.checkoutCurrency : null;
+      lastCartObservation = Math.max(lastCartObservation, cartTokenObservedAt);
+      if (cartTokenObservedAt !== previousObservation) {
+        lastSnapshotSignature = null;
+        lastCartSnapshot = null;
+        lastCheckoutCartToken = null;
+      }
+      if (Array.isArray(state.pendingRetirements)) {
+        pendingCartRetirements = state.pendingRetirements.filter(currentCartRetirement).slice(0, MAX_PENDING_CART_RETIREMENTS);
+        pendingCartRetirements.forEach(function (event) {
+          lastCartObservation = Math.max(lastCartObservation, Date.parse(event.occurredAt));
+        });
+      }
+    } catch (_e) {}
+  }
+
+  function saveCartTokenState() {
+    var serialized = JSON.stringify({ token: priorCartToken,
+      observedAt: cartTokenObservedAt ? new Date(cartTokenObservedAt).toISOString() : null,
+      checkoutCurrency: checkoutCartCurrency,
+      pendingRetirements: pendingCartRetirements });
+    if (setSessionFlag(cartTokenStorageKey, serialized)) loadedCartTokenState = serialized;
+  }
+
+  function usableCartClockTime(value, now) {
+    return Number.isFinite(value) && value <= now + CART_CLOCK_FUTURE_LIMIT_MS ? value : 0;
+  }
+
+  function readCartCacheGuard() {
+    try {
+      var value = localStorage.getItem(cartCacheGenerationKey);
+      var parts = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):(\d{13})$/i.exec(value || "");
+      var floor = parts ? usableCartClockTime(Number(parts[2]), Date.now()) : 0;
+      return floor ? { generation: parts[1], floor: floor } : null;
+    } catch (_e) { return null; }
+  }
+
+  function cartCacheLocks() {
+    try {
+      var locks = window.navigator?.locks;
+      return typeof locks?.request === "function" ? locks : null;
+    } catch (_e) { return null; }
+  }
+
+  async function withCartCacheLock(locks, update) {
+    try { return await locks.request(cartCacheGenerationKey, update); } catch (_e) { return null; }
+  }
+
+  function rotateCartCacheGeneration(floor) {
+    var generation = generateUuid();
+    try {
+      // The fixed-size value can be replaced even when a new key won't fit.
+      localStorage.setItem(cartCacheGenerationKey, generation + ":" + String(floor).padStart(13, "0"));
+      return { generation: generation, floor: floor };
+    } catch (_e) { return null; }
+  }
+
+  function announceCartObservation(eventId, occurredAt, read) {
+    // Publish before removing the read intent. Independent keys let concurrent
+    // tabs record their observations without overwriting one another.
+    var publication = JSON.stringify({ eventId: eventId, occurredAt: occurredAt, generation: read?.generation || null });
+    try {
+      localStorage.setItem(cartPublicationKeyPrefix + generateUuid(), publication);
+    } catch (_e) {
+      if (cartTokenStorageKey) setSessionFlag(cartTokenStorageKey + ":confirmed", "null");
+      if (!read?.key) return;
+      // If storage is full, retain the evidence using this read's reserved
+      // space. Only this writer can replace its unique intent with a POST.
+      read.retainIntent = true;
+      try { localStorage.setItem(read.key, publication); } catch (_ignored) {}
+    }
+  }
+
+  function readCartActivity(currentReadKey) {
+    var now = Date.now();
+    var latestPostTime = 0;
+    var activity = { marker: null, latestTime: 0, currentRead: false, foreignRead: false, legacyActivity: false };
+    var expired = [];
+    try {
+      // Read one snapshot of key names. If a listed intent disappears while
+      // reading it, a newer publication might exist outside that snapshot.
+      var keys = Object.keys(localStorage).filter(function (key) {
+        return key === cartObservationMarkerKey || key.indexOf(cartReadIntentKeyPrefix) === 0 ||
+          key.indexOf(cartPublicationKeyPrefix) === 0;
+      });
+      for (var i = 0; i < Math.min(keys.length, MAX_STORAGE_KEYS_FOR_CART_DEDUP); i++) {
+        var key = keys[i];
+        var entry = JSON.parse(localStorage.getItem(key));
+        var observedAt = Date.parse(entry?.occurredAt);
+        if (!Number.isFinite(observedAt)) return null;
+        var isRead = key.indexOf(cartReadIntentKeyPrefix) === 0 && typeof entry.eventId !== "string";
+        var expiresAt = isRead ? entry.expiresAt : observedAt + CART_CONFIRMATION_MAX_AGE_MS;
+        if (!Number.isFinite(expiresAt)) return null;
+        if (expiresAt <= now) {
+          // A previous tracker can still overwrite its single mutable key.
+          if (key !== cartObservationMarkerKey) expired.push(key);
+          continue;
+        }
+        var usableTime = usableCartClockTime(observedAt, now);
+        activity.latestTime = Math.max(activity.latestTime, usableTime);
+        if (key === cartObservationMarkerKey) {
+          activity.legacyActivity = true;
+        } else if (isRead) {
+          if (key === currentReadKey) activity.currentRead = true;
+          else activity.foreignRead = true;
+        } else if (usableTime && observedAt >= latestPostTime) {
+          activity.marker = observedAt === latestPostTime
+            ? { eventId: null, occurredAt: entry.occurredAt } : entry;
+          latestPostTime = observedAt;
+        }
+      }
+      expired.forEach(function (key) { localStorage.removeItem(key); });
+      activity.generation = readCartCacheGuard()?.generation;
+      return keys.length <= MAX_STORAGE_KEYS_FOR_CART_DEDUP ? activity : null;
+    } catch (_e) { return null; }
+  }
+
+  async function startCartRead(revision) {
+    var locks = cartCacheLocks();
+    var guard = locks && readCartCacheGuard();
+    if (locks && !guard) {
+      guard = await withCartCacheLock(locks, function () {
+        return sameConsent(revision) && (readCartCacheGuard() || rotateCartCacheGeneration(Date.now()));
+      });
+    }
+    if (!sameConsent(revision)) return null;
+    var generation = guard?.generation || null;
+    readCartTokenState();
+    var now = Date.now();
+    var occurredAt = nextCartObservation();
+    var key = cartReadIntentKeyPrefix + generateUuid();
+    var expiresAt = now + CART_READ_INTENT_MAX_AGE_MS;
+    function reserve() {
+      // A unique key keeps overlapping reads visible. Pad it for promotion if storage fills.
+      localStorage.setItem(key,
+        JSON.stringify({ occurredAt: occurredAt, expiresAt: expiresAt, generation: generation }) + " ".repeat(32));
+    }
+    try {
+      reserve();
+    } catch (_e) {
+      // Publish this observation's time as a shared floor before reading. A
+      // later tab can then supersede it even if the wall clock moved backward.
+      var rotated = locks && await withCartCacheLock(locks, function () {
+        if (!sameConsent(revision)) return null;
+        readCartTokenState();
+        var stamp = nextCartObservation();
+        return { stamp: stamp, guard: rotateCartCacheGeneration(Date.parse(stamp)) };
+      });
+      if (!sameConsent(revision)) return null;
+      now = Date.now();
+      occurredAt = rotated?.stamp || nextCartObservation();
+      expiresAt = now + CART_READ_INTENT_MAX_AGE_MS;
+      generation = rotated?.guard?.generation || null;
+      if (cartTokenStorageKey) setSessionFlag(cartTokenStorageKey + ":confirmed", "null");
+      try {
+        reserve();
+      } catch (_retry) {
+        key = null;
+        generation = null;
+      }
+    }
+    return { key: key, occurredAt: occurredAt, expiresAt: expiresAt, generation: generation };
+  }
+
+  function finishCartRead(read) {
+    if (!read?.key || read.retainIntent) return;
+    try { localStorage.removeItem(read.key); } catch (_e) {}
+  }
+
+  function isRecentCartObservation(marker, eventId, generation) {
+    if (!generation || !marker || marker.eventId !== eventId || marker.generation !== generation) return false;
+    var age = Date.now() - Date.parse(marker.occurredAt);
+    return age >= 0 && age < CART_CONFIRMATION_MAX_AGE_MS;
+  }
+
+  function isRecentlyConfirmedCart(signature, marker, generation) {
+    if (!cartTokenStorageKey || !generation || !marker) return false;
+    try {
+      var confirmed = JSON.parse(getSessionFlag(cartTokenStorageKey + ":confirmed"));
+      return confirmed && confirmed.signature === signature && confirmed.generation === generation &&
+        isRecentCartObservation(marker, confirmed.eventId, generation);
+    } catch (_e) { return false; }
+  }
+
+  function rememberConfirmedCart(signature, eventId, read) {
+    if (!cartTokenStorageKey || !signature || signature.length > MAX_STORED_CART_SIGNATURE_LENGTH ||
+        !read?.generation) return;
+    var activity = readCartActivity();
+    if (activity?.generation !== read.generation || activity.marker?.eventId !== eventId ||
+        activity.marker.generation !== read.generation) return;
+    setSessionFlag(cartTokenStorageKey + ":confirmed",
+      JSON.stringify({ eventId: eventId, signature: signature, generation: read.generation }));
+  }
+
+  function cartText(value, maxLength) {
+    return safeTrim(value).slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "") || null;
+  }
+
+  function cartId(value) {
+    if (typeof value === "number" && Number.isSafeInteger(value)) value = String(value);
+    return typeof value === "string" && /^[0-9]{1,32}$/.test(value) ? value : null;
+  }
+
+  function cartMoney(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  function cartAssetUrl(value, sameOrigin) {
+    if (!isNonEmptyString(value)) return null;
+    try {
+      var url = new URL(value, window.location.href);
+      if (url.protocol !== "https:" || url.username || url.password ||
+          (sameOrigin && url.origin !== window.location.origin)) return null;
+      url.hash = "";
+      var variant = sameOrigin ? url.searchParams.get("variant") : null;
+      url.search = "";
+      if (cartId(variant)) url.searchParams.set("variant", variant);
+      return url.href.length <= 2048 ? url.href : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function normalizeCartSnapshot(cart) {
+    if (!cart || !Array.isArray(cart.items) || cart.items.length > 100) return null;
+    // The Shopify cart secret never leaves the storefront.
+    var token = opaqueCartToken(cart.token) || (cart.items.length === 0 ? priorCartToken : null);
+    if (!token ||
+        !/^[A-Z]{3}$/.test(cart.currency) || cartMoney(cart.total_price) === null) return null;
+    var items = [];
+    for (var i = 0; i < cart.items.length; i += 1) {
+      var line = cart.items[i];
+      if (!line) return null;
+      var productId = cartId(line.product_id);
+      var variantId = cartId(line.variant_id);
+      var name = cartText(line.product_title, 250) || cartText(line.title, 250);
+      var unitPrice = cartMoney(line.final_price ?? line.price);
+      var linePrice = cartMoney(line.final_line_price ?? line.line_price);
+      if (!productId || !variantId || !name || !Number.isSafeInteger(line.quantity) ||
+          line.quantity <= 0 || unitPrice === null || linePrice === null) return null;
+      items.push({
+        product_id: productId,
+        variant_id: variantId,
+        product_name: name,
+        variant_title: cartText(line.variant_title, 250),
+        sku: cartText(line.sku, 250),
+        quantity: line.quantity,
+        unit_price: unitPrice,
+        line_price: linePrice,
+        image: cartAssetUrl(line.image || (line.featured_image && line.featured_image.url), false),
+        url: cartAssetUrl(line.url, true)
+      });
+    }
+    return { cart_token: token, currency: cart.currency, total_price: cart.total_price, items: items };
+  }
+
+  function nextCartObservation() {
+    var now = Date.now();
+    var sharedTime = readCartActivity()?.latestTime || 0;
+    var floor = readCartCacheGuard()?.floor || 0;
+    lastCartObservation = Math.max(now, usableCartClockTime(lastCartObservation, now),
+      usableCartClockTime(cartTokenObservedAt, now), sharedTime, floor) + 1;
+    return new Date(lastCartObservation).toISOString();
+  }
+
+  function replayCartRetirements(revision) {
+    if (!sameConsent(revision)) return;
+    readCartTokenState();
+    var valid = pendingCartRetirements.filter(currentCartRetirement);
+    if (valid.length !== pendingCartRetirements.length) {
+      pendingCartRetirements = valid;
+      saveCartTokenState();
+    }
+    pendingCartRetirements.forEach(function (event) {
+      postCartSnapshot({ cart_token: event.token, currency: event.currency, total_price: 0, items: [] },
+        event.occurredAt, "retired", revision, event);
+    });
+  }
+
+  function postCartSnapshot(snapshot, occurredAt, kind, revision, retirement, signature, read) {
+    if (!sameConsent(revision)) return false;
+    var eventKey = retirement ? "retired:" + retirement.eventId : kind;
+    if (retirement && cartObservationEvents[eventKey]) return false;
+    var eventId = retirement ? retirement.eventId : generateUuid();
+    var payload = {
+      action_type: "shopify_cart_snapshot",
+      platform: "shopify",
+      shop_domain: recoveryShopDomain,
+      page_url: window.location.origin + "/",
+      user_id: userId,
+      session_id: sessionId,
+      client_event_id: eventId,
+      occurred_at: occurredAt,
+      cart_snapshot: snapshot
+    };
+    if (kind === "checkout") payload.checkout_started = true;
+    var body = JSON.stringify(payload);
+    var size = new Blob([body]).size;
+    if (size >= 60 * 1024) return false;
+
+    cartObservationEvents[eventKey] = eventId;
+    announceCartObservation(eventId, occurredAt, read);
+
+    function isCurrent() {
+      return sameConsent(revision) && cartObservationEvents[eventKey] === eventId;
+    }
+
+    function isPendingRetirement() {
+      return pendingCartRetirements.some(function (event) { return event.eventId === eventId; });
+    }
+
+    function finish(terminal) {
+      if (retirement) {
+        delete cartObservationEvents[eventKey];
+        if (terminal) {
+          readCartTokenState();
+          if (isPendingRetirement()) {
+            pendingCartRetirements = pendingCartRetirements.filter(function (event) { return event.eventId !== eventId; });
+            saveCartTokenState();
+          }
+        }
+      } else if (kind === "checkout") {
+        lastCheckoutCartToken = null;
+      } else {
+        lastSnapshotSignature = null;
+      }
+    }
+
+    async function send(attempt) {
+      if (!isCurrent()) return;
+      if (retirement) {
+        readCartTokenState();
+        if (!currentCartRetirement(retirement) || !isPendingRetirement()) {
+          finish(true);
+          return;
+        }
+      }
+      var response;
+      try {
+        // Keepalive has a shared 64 KiB limit, including other requests on the page.
+        response = await fetch(eventsUrl, {
+          method: "POST",
+          credentials: "omit",
+          referrerPolicy: "strict-origin",
+          headers: { "Content-Type": "application/json" },
+          body: body,
+          keepalive: size < 48000
+        });
+      } catch (_e) {}
+      if (!isCurrent()) return;
+      if (response?.ok) {
+        if (retirement) finish(true);
+        if (kind === "snapshot") {
+          if (response.headers?.get("X-Kora-Cart-Observation") === eventId) {
+            rememberConfirmedCart(signature, eventId, read);
+          } else finish(true);
+        }
+        return;
+      }
+      var retryable = !response || [408, 409, 429].includes(response.status) || response.status >= 500;
+      if (retryable && attempt < 2) {
+        await repairUnconfirmedRecoveryVisit(response, snapshot, revision);
+        if (!isCurrent()) return;
+        setTimeout(function () { send(attempt + 1); }, attempt === 0 ? 500 : 2000);
+        return;
+      }
+      finish(!retryable);
+      if (retryable && retirement && retirementReplayTimer === null && isPendingRetirement()) {
+        retirementReplayTimer = setTimeout(function () {
+          retirementReplayTimer = null;
+          replayCartRetirements(revision);
+        }, retirementReplayDelay);
+        retirementReplayDelay = Math.min(retirementReplayDelay * 2, 300000);
+      }
+    }
+    send(0);
+    return true;
+  }
+
+  function recordCheckoutIntent(snapshot, occurredAt, revision) {
+    if (snapshot && !snapshot.items.length) return;
+    // A restored page may have only the token and currency while the read is pending.
+    if (!snapshot && Date.now() - cartTokenObservedAt >= CART_RETIREMENT_MAX_AGE_MS) return;
+    var token = snapshot ? snapshot.cart_token : priorCartToken;
+    var currency = snapshot ? snapshot.currency : checkoutCartCurrency;
+    if (!token || !currency) return;
+    var now = Date.now();
+    // Coalesce click and submit for this navigation. A newer observation may have reopened the cart.
+    if (token === lastCheckoutCartToken && now - lastCheckoutIntentAt < 1000 &&
+        readCartActivity()?.marker?.eventId === cartObservationEvents.checkout) return;
+    var marker = { cart_token: token, currency: currency, total_price: 0, items: [] };
+    if (postCartSnapshot(marker, occurredAt, "checkout", revision)) {
+      lastCheckoutCartToken = token;
+      lastCheckoutIntentAt = now;
+    }
+  }
+
+  async function readCartSnapshot(attempt, revision) {
+    if (!sameConsent(revision)) return;
+    var generation = ++cartReadGeneration;
+    cartReadTimer = null;
+    cartReadPending = false;
+    var afterMutation = cartReadAfterMutation;
+    cartReadAfterMutation = false;
+    cartReadInFlight = true;
+    var read;
+    try {
+      read = await startCartRead(revision);
+      if (!read || !sameConsent(revision) || generation !== cartReadGeneration) return;
+      var cart = await fetchCartJson(2500, true);
+      if (!sameConsent(revision) || generation !== cartReadGeneration) return;
+      var now = Date.now();
+      if (now >= read.expiresAt || !usableCartClockTime(Date.parse(read.occurredAt), now)) cart = null;
+      cartReadInFlight = false;
+      if (cartReadPending) {
+        queueCartSnapshot(afterMutation);
+        return;
+      }
+      if (!cart && attempt < 2) {
+        cartReadAfterMutation = afterMutation;
+        cartReadTimer = setTimeout(function () { readCartSnapshot(attempt + 1, revision); }, attempt === 0 ? 500 : 2000);
+        return;
+      }
+      readCartTokenState();
+      var occurredAt = read?.occurredAt;
+      if (Date.parse(occurredAt) <= usableCartClockTime(cartTokenObservedAt, Date.now())) {
+        // A different document in this browser tab observed the cart while this read was pending.
+        queueCartSnapshot(afterMutation);
+        return;
+      }
+      var snapshot = normalizeCartSnapshot(cart);
+      if (!snapshot) {
+        replayCartRetirements(revision);
+        return;
+      }
+      pendingCartRetirements = pendingCartRetirements.filter(function (event) {
+        // A real nonempty observation takes precedence if Shopify reuses a token.
+        return currentCartRetirement(event) && (!snapshot.items.length || event.token !== snapshot.cart_token);
+      });
+      if (priorCartToken && priorCartToken !== snapshot.cart_token) {
+        // Keep the old cart and its retirement together across navigations.
+        if (pendingCartRetirements.length >= MAX_PENDING_CART_RETIREMENTS) {
+          replayCartRetirements(revision);
+            return;
+        }
+        pendingCartRetirements.push({ token: priorCartToken, currency: snapshot.currency, eventId: generateUuid(),
+          occurredAt: occurredAt });
+      }
+      priorCartToken = snapshot.cart_token;
+      cartTokenObservedAt = Date.parse(occurredAt);
+      checkoutCartCurrency = snapshot.items.length ? snapshot.currency : null;
+      saveCartTokenState();
+      replayCartRetirements(revision);
+      lastCartSnapshot = snapshot;
+      if (snapshot.items.length === 0) lastCheckoutCartToken = null;
+      var signature = JSON.stringify(snapshot);
+      var activity = readCartActivity(read?.key);
+      var marker = activity?.marker;
+      var generation = read?.generation;
+      var sameLocalObservation = signature === lastSnapshotSignature &&
+        isRecentCartObservation(marker, cartObservationEvents.snapshot, generation);
+      var uncontestedRead = generation && activity?.generation === generation &&
+        activity.currentRead && !activity.foreignRead && !activity.legacyActivity;
+      if (afterMutation || !uncontestedRead ||
+          (!sameLocalObservation && !isRecentlyConfirmedCart(signature, marker, generation))) {
+        if (postCartSnapshot(snapshot, occurredAt, "snapshot", revision, null, signature, read)) {
+          lastSnapshotSignature = signature;
+        }
+      }
+      if (checkoutPendingAt && Date.now() - checkoutPendingAt < 3000) {
+        recordCheckoutIntent(snapshot, nextCartObservation(), revision);
+      }
+      checkoutPendingAt = 0;
+    } finally {
+      finishCartRead(read);
+    }
+  }
+
+  function queueCartSnapshot(afterMutation) {
+    var revision = permittedConsentRevision();
+    if (!cartRecoveryEnabled || revision === null) return;
+    cartReadPending = true;
+    cartReadAfterMutation = cartReadAfterMutation || afterMutation === true;
+    if (!cartReadInFlight && cartReadTimer === null) {
+      cartReadTimer = setTimeout(function () { readCartSnapshot(0, revision); }, 75);
+    }
+  }
+
+  function queueCheckoutIntent() {
+    var revision = permittedConsentRevision();
+    if (revision === null) return;
+    readCartTokenState();
+    recordCheckoutIntent(lastCartSnapshot, nextCartObservation(), revision);
+    if (!lastCartSnapshot || !lastCartSnapshot.items.length || cartReadInFlight || cartReadPending) {
+      checkoutPendingAt = Date.now();
+      if (!cartReadInFlight) queueCartSnapshot();
+    }
+  }
+
+  function resetCartRecovery() {
+    if (cartReadTimer !== null) clearTimeout(cartReadTimer);
+    if (retirementReplayTimer !== null) clearTimeout(retirementReplayTimer);
+    cartReadTimer = null;
+    cartReadInFlight = false;
+    cartReadPending = false;
+    cartReadAfterMutation = false;
+    retirementReplayTimer = null;
+    retirementReplayDelay = 30000;
+    checkoutPendingAt = 0;
+    lastCartSnapshot = null;
+    lastCheckoutCartToken = null;
+    lastCheckoutIntentAt = 0;
+    lastSnapshotSignature = null;
+    cartObservationEvents = {};
+    recoveryVisitV2Body = null;
+    priorCartToken = null;
+    cartTokenObservedAt = 0;
+    checkoutCartCurrency = null;
+    pendingCartRetirements = [];
+    setSessionFlag(cartTokenStorageKey, "null");
+    setSessionFlag(cartTokenStorageKey + ":confirmed", "null");
+    loadedCartTokenState = getSessionFlag(cartTokenStorageKey);
   }
 
   // ============================================================
@@ -1305,6 +2006,7 @@
       if (sameConsent(revision)) sendProductViewIfPossible();
     }, 250);
     sendViewCartOnceIfCartPage();
+    if (cartRecoveryEnabled) queueCartSnapshot();
   }
 
   function init() {
@@ -1314,7 +2016,12 @@
       // 4) interceptores e listeners
       installFetchInterceptor();
       installXmlHttpRequestInterceptor();
-      if (!checkoutByPixel) attachBeginCheckoutListeners();
+      if (!checkoutByPixel || cartRecoveryEnabled) attachBeginCheckoutListeners();
+      if (cartRecoveryEnabled) {
+        window.addEventListener("pageshow", function (event) {
+          if (event.persisted) queueCartSnapshot();
+        });
+      }
 
       console.log("[KoraTracker] Storefront tracking inicializado.", {
         shop_domain: shopDomain,
@@ -1337,5 +2044,5 @@
     init();
   }
 
-  return sendInitialEvents;
+  return { sendInitialEvents: sendInitialEvents, resetCartRecovery: resetCartRecovery };
 });
