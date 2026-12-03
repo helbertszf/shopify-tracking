@@ -18,7 +18,7 @@ function storage(initial = {}) {
   });
 }
 
-function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", locks, session = storage(),
+function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", rootShopDomain, locks, session = storage(),
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
@@ -66,7 +66,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, pro
     document: {
       readyState: 'complete', referrer,
       cookie: '_kora_uid=returning.visitor; _shopify_y=original-alias',
-      getElementById: () => null,
+      getElementById: id => id === 'kora-tracking-root' && rootShopDomain ? { dataset: { shopDomain: rootShopDomain } } : null,
       addEventListener: (event, handler) => listeners.set(event, handler),
     },
     console: { log() {}, warn() {}, error() {} },
@@ -450,6 +450,7 @@ function cart(token = 'cart-token-1', quantity = 1) {
 function bootPilot(options = {}) {
   const snapshots = [];
   const visits = [];
+  const sentActions = [];
   let currentCart = cart();
   const {
     snapshotStatuses = [], visitStatuses = [], acknowledge = true, url = store + '/products/bolsa',
@@ -466,6 +467,7 @@ function bootPilot(options = {}) {
       }
       if (path === 'https://api.example/events') {
         const event = JSON.parse(init.body);
+        sentActions.push(event.action_type);
         if (event.action_type !== 'shopify_cart_snapshot') {
           visits.push(event);
           const status = event.action_type === 'site_visit' ? visitStatuses.shift() ?? 200 : 200;
@@ -480,12 +482,13 @@ function bootPilot(options = {}) {
         };
       }
       if (String(path?.url ?? path).includes('/cart/')) {
-        return { ok: mutationStatus === 200, status: mutationStatus, clone: () => ({ json: async () => ({ items: [] }) }) };
+        const body = mutationStatus === 422 ? { status: 422, message: 'Only one item was available' } : { items: [] };
+        return { ok: mutationStatus === 200, status: mutationStatus, clone: () => ({ json: async () => body }) };
       }
     },
   });
   return {
-    ...page, snapshots, visits, setCart: value => { currentCart = value; },
+    ...page, snapshots, visits, sentActions, setCart: value => { currentCart = value; },
     async readCart(delay = 75) {
       page.runTimer(delay);
       await settle();
@@ -504,6 +507,29 @@ test('cart recovery requires opt-in, Shopify V2 and a permanent Shopify domain',
     assert.equal(page.listeners.has('pageshow'), false);
     assert.equal(page.snapshots.length, 0);
   }
+});
+
+test('an older embed shares one cart read across visit, view and recovery', async () => {
+  const page = bootPilot({ url: store + '/cart', shopDomain: null, rootShopDomain: 'OLDER.myshopify.com' });
+  await page.readCart();
+  assert.equal(page.requests.filter(path => String(path).endsWith('/cart.js')).length, 1);
+  assert.deepEqual(page.sentActions, ['site_visit', 'view_cart', 'shopify_cart_snapshot']);
+  assert.equal(page.snapshots.length, 1);
+  assert.equal(page.snapshots[0].event.shop_domain, 'older.myshopify.com');
+  for (const name of ['site_visit', 'view_cart']) {
+    const event = page.visits.find(event => event.action_type === name);
+    assert.equal(event.tracking_version, 2);
+    assert.equal(event.items_count, 1);
+  }
+});
+
+test('V2 visit and cart view still send when the initial cart request fails', async () => {
+  const page = bootPilot({ url: store + '/cart', cartResponse: () => ({ ok: false, status: 503 }) });
+  await page.readCart();
+  assert.equal(page.countTimer(500), 1);
+  assert.equal(page.snapshots.length, 0);
+  assert.deepEqual(page.visits.map(event => event.action_type), ['site_visit', 'view_cart']);
+  assert.ok(page.visits.every(event => event.tracking_version === 2));
 });
 
 test('recovery uses the V2 visit identity on a configured store and removes URL and cart secrets', async () => {
@@ -663,12 +689,10 @@ test('revocation discards an in-flight cart read and a retry even after the shop
 test('the first unconfirmed cart repairs a failed V2 visit, then retries the same snapshot', async () => {
   const session = storage({ _kora_sid: sessionId });
   const page = bootPilot({ session, visitStatuses: [503, 503, 503, 200], snapshotStatuses: [409, 204] });
-  await settle();
+  await page.readCart();
+  assert.equal(session.getItem('__kora_site_visit_sent__'), null);
   await page.readCart(1000);
   await page.readCart(2000);
-  assert.equal(session.getItem('__kora_site_visit_sent__'), null);
-
-  await page.readCart();
   assert.equal(session.getItem('__kora_site_visit_sent__'), '1');
   assert.equal(page.visits.length, 4);
   assert.equal(new Set(page.visits.map(event => event.client_event_id)).size, 1);
@@ -734,8 +758,9 @@ test('a stock-limited 422 from cart/add still refreshes the partially updated ca
   page.setCart(cart('cart-token-1', 0));
   await page.readCart();
   page.setCart(cart('cart-token-1', 2));
-  const response = await page.window.fetch('/cart/add.js', { method: 'POST' });
+  const response = await page.window.fetch({ url: '/cart/add.js', method: 'POST' });
   assert.equal(response.status, 422);
   await page.readCart();
+  assert.equal(page.visits.some(event => event.action_type === 'add_to_cart'), false);
   assert.equal(page.snapshots[1].event.cart_snapshot.items[0].quantity, 2);
 });
