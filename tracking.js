@@ -32,7 +32,7 @@
   // Keep the storefront checkout marker until the checkout pixel completes its own cutover.
   var checkoutByPixel = trackingV2 && (!sharedStorefrontV2 || storefrontHostname === "paccostore.com.br");
   // This list is independent of the V2 rollout and is updated as stores are verified for recovery.
-  var sharedCartRecoveryStorefronts = [];
+  var sharedCartRecoveryStorefronts = ["vilmamirian.com.br"];
   var recoveryRequested = CONFIG.shopify_cart_recovery === true ||
     (CONFIG.shopify_cart_recovery == null && sharedCartRecoveryStorefronts.includes(storefrontHostname));
   var started = false;
