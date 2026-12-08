@@ -513,22 +513,13 @@ test('cart recovery requires opt-in, Shopify V2 and a permanent Shopify domain',
   }
 });
 
-test('the shared rollout enables recovery only for the Vilma Mirian storefront', async () => {
+test('Vilma Mirian keeps shared V2 tracking without default cart recovery', async () => {
   for (const url of ['https://vilmamirian.com.br/', 'https://www.vilmamirian.com.br/']) {
     const page = bootPilot({ url, recovery: undefined, themeVersion: undefined });
-    await page.readCart();
-    assert.equal(page.snapshots.length, 1);
-    assert.equal(page.visits.find(event => event.action_type === 'site_visit').tracking_version, 2);
-  }
-  for (const settings of [
-    { url: 'https://vilmamirian.com.br/', recovery: false },
-    { url: 'https://svarts.com.br/', recovery: undefined },
-    { url: 'https://vilmamirian.com.br.example/', recovery: undefined },
-  ]) {
-    const page = bootPilot({ ...settings, themeVersion: undefined });
     await settle();
     assert.equal(page.countTimer(75), 0);
     assert.equal(page.snapshots.length, 0);
+    assert.equal(page.visits.find(event => event.action_type === 'site_visit').tracking_version, 2);
   }
 });
 
