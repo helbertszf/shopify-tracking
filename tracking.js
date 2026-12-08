@@ -23,9 +23,10 @@
   var sharedV2Storefronts = [
     "alastra.com.br", "anasatelie.com.br", "brunaerler.com.br", "bottegavera.com.br",
     "callmyclassics.com.br", "circletime.com.br", "fiezzo.com", "floravieonline.com.br",
+    "guarirobaloja.com.br",
     "jubijufinas.com.br", "lindaflormodafeminina.com.br", "loibrasil.com.br", "useluminus.com.br",
     "lojalunaire.com", "paccostore.com.br", "reginasarkis.com.br", "sleepo.com.br",
-    "somosplus.com.br", "svarts.com.br", "vilmamirian.com.br"
+    "somosplus.com.br", "svarts.com.br", "villeneuve.com.br", "vilmamirian.com.br", "usevivazz.com"
   ];
   var sharedStorefrontV2 = sharedV2Storefronts.indexOf(storefrontHostname) !== -1;
   var trackingV2 = provider.toLowerCase() === "shopify" && (sharedStorefrontV2 || CONFIG.tracking_version === 2);

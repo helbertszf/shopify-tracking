@@ -172,6 +172,20 @@ test('an eligible storefront with a legacy pixel keeps one checkout marker under
     .every(request => request.referrerPolicy === 'strict-origin'));
 });
 
+test('new V2 storefronts keep the legacy checkout marker during the pixel rollout', async () => {
+  for (const host of ['guarirobaloja.com.br', 'usevivazz.com', 'www.villeneuve.com.br']) {
+    const page = boot({ url: `https://${host}/` });
+    await page.window.fetch('/checkout');
+    await settle();
+    const events = page.sent.map(JSON.parse);
+    assert.equal(events.find(event => event.action_type === 'site_visit').tracking_version, 2);
+    const checkout = events.filter(event => event.action_type === 'begin_checkout');
+    assert.equal(checkout.length, 1);
+    assert.equal(checkout[0].tracking_version, undefined);
+    assert.equal(checkout[0].source, 'shopify_app_embed');
+  }
+});
+
 test('an unlisted Shopify storefront stays on the current legacy default', async () => {
   const page = boot({ url: 'https://svarts.com.br.example/', shopify: null });
   await settle();
