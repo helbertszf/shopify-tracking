@@ -173,7 +173,7 @@ test('an eligible storefront with a legacy pixel keeps one checkout marker under
 });
 
 test('new V2 storefronts keep the legacy checkout marker during the pixel rollout', async () => {
-  for (const host of ['guarirobaloja.com.br', 'usevivazz.com', 'www.villeneuve.com.br']) {
+  for (const host of ['friga.com.br', 'guarirobaloja.com.br', 'usevivazz.com', 'www.villeneuve.com.br']) {
     const page = boot({ url: `https://${host}/` });
     await page.window.fetch('/checkout');
     await settle();

@@ -22,7 +22,7 @@
   var storefrontHostname = window.location.hostname.toLowerCase().replace(/^www\./, "");
   var sharedV2Storefronts = [
     "alastra.com.br", "anasatelie.com.br", "brunaerler.com.br", "bottegavera.com.br",
-    "callmyclassics.com.br", "circletime.com.br", "fiezzo.com", "floravieonline.com.br",
+    "callmyclassics.com.br", "circletime.com.br", "fiezzo.com", "floravieonline.com.br", "friga.com.br",
     "guarirobaloja.com.br",
     "jubijufinas.com.br", "lindaflormodafeminina.com.br", "loibrasil.com.br", "useluminus.com.br",
     "lojalunaire.com", "paccostore.com.br", "reginasarkis.com.br", "sleepo.com.br",
