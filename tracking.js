@@ -612,6 +612,22 @@
     } catch (_e) {}
   }
 
+  // All keepalive requests share the browser's 64 KiB in-flight budget.
+  // Multi-adds carry the other lines on each event. Leave headroom for
+  // other scripts and send overflow normally, without discarding any lines.
+  var pendingEventBytes = 0;
+  async function postEvent(options, size) {
+    if (size == null) size = typeof Blob === "function" ? new Blob([options.body]).size : options.body.length * 3;
+    options.keepalive = pendingEventBytes + size < 48000;
+    if (!options.keepalive) return fetch(eventsUrl, options);
+    pendingEventBytes += size;
+    try {
+      return await fetch(eventsUrl, options);
+    } finally {
+      pendingEventBytes -= size;
+    }
+  }
+
   function sendEvent(actionType, extraData) {
     var revision = permittedConsentRevision();
     if (!eventsUrl || revision === null) return;
@@ -672,12 +688,11 @@
       payload.referrer = redactContactLinkUrl(sessionAttribution.referrer);
     }
     try {
-      return fetch(eventsUrl, {
+      return postEvent({
         method: "POST",
         referrerPolicy: trackingV2 ? "strict-origin" : undefined,
         headers: { "Content-Type": "application/json" },
-        body: safeJsonStringify(payload),
-        keepalive: true
+        body: safeJsonStringify(payload)
       }).catch(function (e) {
         console.error("[KoraTracker] Erro ao enviar evento:", actionType, e);
       });
@@ -700,12 +715,11 @@
     }
 
     try {
-      return fetch(eventsUrl, {
+      return postEvent({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: body,
-        referrerPolicy: "strict-origin",
-        keepalive: true
+        referrerPolicy: "strict-origin"
       }).then(function (response) {
         if (response.status === 408 || response.status === 429 || response.status >= 500) return retry();
         return response;
@@ -763,8 +777,9 @@
   function cartMutation(value, method) {
     var url = storefrontUrl(value);
     if (!url) return null;
-    var action = /\/cart\/(add|change|update|clear)(?:\.js)?\/?$/.exec(url.pathname);
     var verb = String(method || "GET").toUpperCase();
+    if (verb === "POST" && /\/cart\/add(?:\.js(?:on)?)?\/?$/.test(url.pathname)) return "add";
+    var action = /\/cart\/(change|update|clear)(?:\.js)?\/?$/.exec(url.pathname);
     if (action && (verb === "POST" || (verb === "GET" && action[1] === "change"))) return action[1];
     if (verb === "POST" && /\/cart\/?$/.test(url.pathname)) return "update";
     return null;
@@ -931,11 +946,16 @@
     return null;
   }
 
+  function productCode(value) {
+    if (Number.isSafeInteger(value)) return String(value);
+    return safeTrim(value) || null;
+  }
+
   function normalizeProductObject(productObj) {
     if (!productObj || typeof productObj !== "object") return null;
 
     var id = null;
-    var sku = null;
+    var sku = productCode(productObj.sku);
     var name = null;
     var category = null;
     var price = null;
@@ -943,17 +963,13 @@
     var brand = null;
 
     if (productObj.id !== undefined && productObj.id !== null) {
-      id = String(productObj.id);
+      id = productCode(productObj.id);
     }
     if (productObj.product_id !== undefined && productObj.product_id !== null) {
-      id = String(productObj.product_id);
+      id = productCode(productObj.product_id);
     }
     if (productObj.productId !== undefined && productObj.productId !== null) {
-      id = String(productObj.productId);
-    }
-
-    if (productObj.sku !== undefined && productObj.sku !== null) {
-      sku = String(productObj.sku);
+      id = productCode(productObj.productId);
     }
 
     name = pickFirstNonEmptyString([
@@ -1251,27 +1267,24 @@
   // ============================================================
   // 12) add_to_cart (fetch + XHR)
   // ============================================================
-  function normalizeAddToCartResponseToItems(json) {
-    if (!json) return [];
-
+  function normalizeAddToCartResponseToItems(json, responseUrl) {
+    // A redirect to /cart.js returns every line, including older purchases.
+    if (responseUrl && cartMutation(responseUrl, "POST") !== "add") return [];
+    if (!json || typeof json !== "object") return [];
     if (Array.isArray(json)) return json;
-    if (json.items && Array.isArray(json.items)) return json.items;
-
+    if ("item_count" in json || "total_price" in json || "token" in json) return [];
+    if ("items" in json) return Array.isArray(json.items) ? json.items : [];
     return [json];
   }
 
   function additionFields(item) {
-    if (!item || typeof item !== "object") return;
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
 
-    var productId = item.product_id !== undefined && item.product_id !== null ? String(item.product_id) : null;
-    var variantId = item.variant_id !== undefined && item.variant_id !== null ? String(item.variant_id) : null;
-
-    var sku = null;
-    if (item.sku !== undefined && item.sku !== null) {
-      sku = String(item.sku);
-    }
-
+    var productId = productCode(item.product_id);
+    var variantId = productCode(item.variant_id);
+    var sku = productCode(item.sku);
     var name = pickFirstNonEmptyString([item.product_title, item.title, item.name]);
+    if (!productId && !variantId && !sku && !name) return;
     var quantity = item.quantity !== undefined && item.quantity !== null ? Number(item.quantity) : null;
     if (!Number.isFinite(quantity)) quantity = null;
 
@@ -1333,15 +1346,15 @@
         var args = arguments;
         var revision = permittedConsentRevision();
         var url = "";
+        var mutation;
         try {
-          url = args[0] ? String(args[0]) : "";
+          url = String(args[0]?.url || args[0] || "");
+          mutation = cartMutation(url, args[1]?.method || args[0]?.method);
         } catch (_e) {}
 
         return originalFetch.apply(this, args).then(function (response) {
           if (!sameConsent(revision)) return response;
           try {
-            var recoveryUrl = args[0]?.url || url;
-            var mutation = cartMutation(recoveryUrl, args[1]?.method || args[0]?.method);
             // Shopify may add the available stock while rejecting the full quantity.
             if (cartRecoveryEnabled && mutation && (response.ok || response.status === 422)) {
               queueCartSnapshot(true);
@@ -1352,15 +1365,13 @@
                 .json()
                 .then(function (json) {
                   if (!sameConsent(revision)) return;
-                  sendAdditions(normalizeAddToCartResponseToItems(json));
+                  sendAdditions(normalizeAddToCartResponseToItems(json, response.url));
                 })
                 .catch(function () {});
             }
 
-            if (url.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "fetch_checkout" }, response.ok && storefrontCheckoutUrl(url));
-            } else if (cartRecoveryEnabled && response.ok && storefrontCheckoutUrl(recoveryUrl)) {
-              queueCheckoutIntent();
+            if (!mutation && response.ok && storefrontCheckoutUrl(url)) {
+              sendBeginCheckoutOnce({ trigger: "fetch_checkout" }, true);
             }
           } catch (_e) {}
 
@@ -1411,11 +1422,11 @@
             }
             if (mutation === "add" && succeeded) {
               var json = xhr.responseType === "json" ? xhr.response : JSON.parse(xhr.responseText);
-              sendAdditions(normalizeAddToCartResponseToItems(json));
+              sendAdditions(normalizeAddToCartResponseToItems(json, xhr.responseURL));
             }
 
-            if (requestUrl.indexOf("/checkout") !== -1) {
-              sendBeginCheckoutOnce({ trigger: "xhr_checkout" }, succeeded && storefrontCheckoutUrl(requestUrl));
+            if (!mutation && succeeded && storefrontCheckoutUrl(requestUrl)) {
+              sendBeginCheckoutOnce({ trigger: "xhr_checkout" }, true);
             }
           } catch (_e) {}
         });
@@ -1833,15 +1844,13 @@
       }
       var response;
       try {
-        // Keepalive has a shared 64 KiB limit, including other requests on the page.
-        response = await fetch(eventsUrl, {
+        response = await postEvent({
           method: "POST",
           credentials: "omit",
           referrerPolicy: "strict-origin",
           headers: { "Content-Type": "application/json" },
-          body: body,
-          keepalive: size < 48000
-        });
+          body: body
+        }, size);
       } catch (_e) {}
       if (!isCurrent()) return;
       if (response?.ok) {
