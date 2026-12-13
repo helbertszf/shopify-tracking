@@ -373,6 +373,106 @@ test('Shopify retries an unsent initial visit after new consent without reinstal
   assert.equal(JSON.parse(page.sent[0]).cart_value, 2);
 });
 
+for (const [version, host] of [['V2', 'paccostore.com.br'], ['legacy', 'store.example']]) {
+  test(version + ' product views preserve an actual numeric SKU even when it equals the variant ID', async () => {
+    const page = boot({ url: 'https://' + host + '/products/bolsa',
+      product: { id: 12, variant_id: 34, sku: '34', title: 'Bolsa', type: 'Acessórios', price: 12.5 } });
+    await settle();
+    page.runTimer(250);
+    await settle();
+    const views = page.sent.map(JSON.parse).filter(event => event.action_type === 'product_view');
+    assert.equal(views.length, 1);
+    const [view] = views;
+    assert.equal(view.platform, 'shopify');
+    assert.equal(view.tracking_version, version === 'V2' ? 2 : undefined);
+    assert.equal(view.product_id, '12');
+    assert.equal(view.product_variant_id, '34');
+    assert.equal(view.product_sku, '34');
+    assert.equal(view.sku_is_fallback, false);
+    assert.equal(view.product_category, 'Acessórios');
+  });
+
+  test(version + ' multi-add keeps per-line analytics with the other lines of this operation only', async () => {
+    const items = [
+      { product_id: 10, variant_id: 100, sku: 'SKU-100', product_title: 'Bolsa', product_type: 'Acessórios', price: 1500, quantity: 2, properties: { private: 'omit' } },
+      { product_id: 11, variant_id: 101, sku: 'SKU-101', title: 'Blusa', product_type: 'Roupas', price: 2000, quantity: 1 }
+    ];
+    const request = { url: 'https://' + host + '/pt-br/cart/add.js?sections=cart', method: 'POST' };
+    const page = boot({ url: 'https://' + host + '/', fetchOverride: path => path === request
+      ? { ok: true, clone: () => ({ json: async () => ({ items }) }) } : undefined });
+    await settle();
+    await page.window.fetch(request);
+    await settle();
+    const additions = page.sent.map(JSON.parse).filter(event => event.action_type === 'add_to_cart');
+    assert.equal(additions.length, 2);
+    for (const [i, event] of additions.entries()) {
+      const item = items[i], other = items[1 - i];
+      assert.equal(event.platform, 'shopify');
+      assert.equal(event.tracking_version, version === 'V2' ? 2 : undefined);
+      assert.equal(event.product_id, String(item.product_id));
+      assert.equal(event.product_variant_id, String(item.variant_id));
+      assert.equal(event.product_sku, item.sku);
+      assert.equal(event.sku_is_fallback, false);
+      assert.equal(event.product_category, item.product_type);
+      assert.equal(event.product_price, item.price / 100);
+      assert.equal(event.quantity, item.quantity);
+      assert.equal(event.addition_size, 2);
+      assert.equal(event.addition_incomplete, undefined);
+      assert.deepEqual(event.addition_siblings, [{
+        product_id: String(other.product_id), product_sku: other.sku, sku_is_fallback: false,
+        product_name: other.product_title || other.title, product_category: other.product_type
+      }]);
+    }
+    if (version === 'V2') assert.notEqual(additions[0].client_event_id, additions[1].client_event_id);
+  });
+}
+
+test('XHR additions distinguish single items, invalid lines, large operations and failed attempts', async () => {
+  class Xhr {
+    open() {}
+    send() {}
+    addEventListener(_name, handler) { this.load = handler; }
+  }
+  const page = boot({ url: 'https://paccostore.com.br/', XMLHttpRequest: Xhr });
+  await settle();
+  const item = { product_id: 12, variant_id: 34, title: 'Bolsa', quantity: 2 };
+  function add(response, status = 200) {
+    const xhr = new page.window.XMLHttpRequest();
+    xhr.open('POST', '/cart/add.js');
+    xhr.send();
+    Object.assign(xhr, { status, responseType: 'json', response });
+    xhr.load();
+  }
+  add(item);
+  add({ items: [item, null] });
+  add({ items: Array(13).fill(item) });
+  add(item, 422);
+  await settle();
+  const actions = page.sent.map(JSON.parse).filter(event => event.action_type === 'add_to_cart');
+  assert.equal(actions.length, 15);
+  assert.equal(actions[0].addition_size, 1);
+  assert.equal(actions[0].product_sku, null);
+  assert.equal(actions[0].addition_siblings, undefined);
+  assert.equal(actions[1].addition_size, 2);
+  assert.equal(actions[1].addition_incomplete, true);
+  for (const line of actions.slice(2)) {
+    assert.equal(line.addition_size, 13);
+    assert.equal(line.addition_incomplete, true);
+    assert.equal(line.addition_siblings, undefined);
+  }
+});
+
+test('unsuccessful or unrelated fetch requests cannot produce cart additions', async () => {
+  const page = boot({ url: 'https://paccostore.com.br/', fetchOverride: url => String(url).includes('/cart/add')
+    ? { ok: !url.includes('failed'), clone: () => ({ json: async () => ({ product_id: 12 }) }) } : undefined });
+  await settle();
+  for (const url of ['/cart/add.js?failed', '/cart/additional', 'https://other.example/cart/add.js']) {
+    await page.window.fetch(url, { method: 'POST' });
+  }
+  await settle();
+  assert.equal(page.sent.map(JSON.parse).some(event => event.action_type === 'add_to_cart'), false);
+});
+
 test('Shopify drops fetch and XHR cart actions that start during revocation and finish after new consent', async () => {
   let allowed = true;
   let finishFetch;
@@ -390,26 +490,28 @@ test('Shopify drops fetch and XHR cart actions that start during revocation and 
   await settle();
   allowed = false;
   page.listeners.get('visitorConsentCollected')();
-  const blockedFetch = page.window.fetch('/cart/add.js');
+  const blockedFetch = page.window.fetch('/cart/add.js', { method: 'POST' });
   const blockedXhr = new page.window.XMLHttpRequest();
   blockedXhr.open('POST', '/cart/add.js');
   blockedXhr.send();
   allowed = true;
   page.listeners.get('visitorConsentCollected')();
-  const cartResponse = { clone: () => ({ json: async () => cartItem }) };
+  const cartResponse = { ok: true, clone: () => ({ json: async () => cartItem }) };
   finishFetch(cartResponse);
   await blockedFetch;
+  blockedXhr.status = 200;
   blockedXhr.responseText = JSON.stringify(cartItem);
   blockedXhr.load();
   await settle();
   assert.deepEqual(page.sent.map(body => JSON.parse(body).action_type), ['site_visit']);
 
-  const allowedFetch = page.window.fetch('/cart/add.js');
+  const allowedFetch = page.window.fetch('/cart/add.js', { method: 'POST' });
   finishFetch(cartResponse);
   await allowedFetch;
   const allowedXhr = new page.window.XMLHttpRequest();
   allowedXhr.open('POST', '/cart/add.js');
   allowedXhr.send();
+  allowedXhr.status = 200;
   allowedXhr.responseText = JSON.stringify(cartItem);
   allowedXhr.load();
   await settle();

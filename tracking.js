@@ -636,6 +636,12 @@
       }
     }
 
+    if (provider.toLowerCase() === "shopify" && (actionType === "product_view" || actionType === "add_to_cart")) {
+      payload.platform = "shopify";
+      // The Shopify embed and cart response supply a real SKU or null, never an ID fallback.
+      payload.sku_is_fallback = false;
+    }
+
     if (trackingV2 && actionType !== "begin_checkout") {
       payload.tracking_version = 2;
       payload.platform = "shopify";
@@ -1254,7 +1260,7 @@
     return [json];
   }
 
-  function sendAddToCartFromItem(item) {
+  function additionFields(item) {
     if (!item || typeof item !== "object") return;
 
     var productId = item.product_id !== undefined && item.product_id !== null ? String(item.product_id) : null;
@@ -1282,7 +1288,8 @@
       variantTitle = null;
     }
 
-    sendEvent("add_to_cart", {
+    return {
+      product_category: pickFirstNonEmptyString([item.product_type, item.product_category]),
       product_id: productId,
       product_variant_id: variantId,
       product_sku: sku,
@@ -1290,6 +1297,29 @@
       product_price: price,
       product_size: variantTitle,
       quantity: quantity
+    };
+  }
+
+  function sendAdditions(items) {
+    // Preserve per-line analytics and positive matches. Exclusions need the
+    // other lines of this operation, never the rest of the pre-existing cart.
+    var lines = items.map(additionFields);
+    lines.forEach(function (line, index) {
+      if (!line) return;
+      line.addition_size = lines.length;
+      if (lines.length > 12) {
+        line.addition_incomplete = true;
+      } else if (lines.length > 1) {
+        line.addition_siblings = lines.map(function (other, i) {
+          if (i === index || !other) return null;
+          return {
+            product_id: other.product_id, product_sku: other.product_sku, sku_is_fallback: false,
+            product_name: other.product_name, product_category: other.product_category
+          };
+        }).filter(Boolean);
+        if (line.addition_siblings.length !== lines.length - 1) line.addition_incomplete = true;
+      }
+      sendEvent("add_to_cart", line);
     });
   }
 
@@ -1310,22 +1340,19 @@
         return originalFetch.apply(this, args).then(function (response) {
           if (!sameConsent(revision)) return response;
           try {
-            var recoveryUrl = (cartRecoveryEnabled && args[0]?.url) || url;
-            var mutation = cartRecoveryEnabled && cartMutation(recoveryUrl, args[1]?.method || args[0]?.method);
+            var recoveryUrl = args[0]?.url || url;
+            var mutation = cartMutation(recoveryUrl, args[1]?.method || args[0]?.method);
             // Shopify may add the available stock while rejecting the full quantity.
-            if (mutation && (response.ok || response.status === 422)) {
+            if (cartRecoveryEnabled && mutation && (response.ok || response.status === 422)) {
               queueCartSnapshot(true);
             }
-            if (url.indexOf("/cart/add") !== -1) {
+            if (mutation === "add" && response.ok) {
               var clone = response.clone();
               clone
                 .json()
                 .then(function (json) {
                   if (!sameConsent(revision)) return;
-                  var items = normalizeAddToCartResponseToItems(json);
-                  for (var i = 0; i < items.length; i++) {
-                    sendAddToCartFromItem(items[i]);
-                  }
+                  sendAdditions(normalizeAddToCartResponseToItems(json));
                 })
                 .catch(function () {});
             }
@@ -1378,25 +1405,13 @@
             if (!requestUrl || !sameConsent(revision)) return;
 
             var succeeded = xhr.status >= 200 && xhr.status < 300;
-            var mutation = cartRecoveryEnabled && cartMutation(requestUrl, requestMethod);
-            if (mutation && (succeeded || xhr.status === 422)) {
+            var mutation = cartMutation(requestUrl, requestMethod);
+            if (cartRecoveryEnabled && mutation && (succeeded || xhr.status === 422)) {
               queueCartSnapshot(true);
             }
-            if (requestUrl.indexOf("/cart/add") !== -1) {
-              var text = xhr.responseText;
-              if (!isNonEmptyString(text)) return;
-
-              var json = null;
-              try {
-                json = JSON.parse(text);
-              } catch (_e) {
-                return;
-              }
-
-              var items = normalizeAddToCartResponseToItems(json);
-              for (var i = 0; i < items.length; i++) {
-                sendAddToCartFromItem(items[i]);
-              }
+            if (mutation === "add" && succeeded) {
+              var json = xhr.responseType === "json" ? xhr.response : JSON.parse(xhr.responseText);
+              sendAdditions(normalizeAddToCartResponseToItems(json));
             }
 
             if (requestUrl.indexOf("/checkout") !== -1) {
