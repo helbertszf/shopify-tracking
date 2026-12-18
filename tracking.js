@@ -29,9 +29,10 @@
     "somosplus.com.br", "svarts.com.br", "villeneuve.com.br", "vilmamirian.com.br", "usevivazz.com"
   ];
   var sharedStorefrontV2 = sharedV2Storefronts.indexOf(storefrontHostname) !== -1;
-  var trackingV2 = provider.toLowerCase() === "shopify" && (sharedStorefrontV2 || CONFIG.tracking_version === 2);
+  var bridgeRequested = CONFIG.shopify_pixel_bridge === true;
+  var trackingV2 = provider.toLowerCase() === "shopify" && (bridgeRequested || sharedStorefrontV2 || CONFIG.tracking_version === 2);
   // Keep the storefront checkout marker until the checkout pixel completes its own cutover.
-  var checkoutByPixel = trackingV2 && (!sharedStorefrontV2 || storefrontHostname === "paccostore.com.br");
+  var checkoutByPixel = trackingV2 && (bridgeRequested || !sharedStorefrontV2 || storefrontHostname === "paccostore.com.br");
   var recoveryRequested = CONFIG.shopify_cart_recovery === true;
   var started = false;
   var previouslyAllowed = false;
@@ -496,16 +497,29 @@
     } catch (_e) {}
   }
 
-
-  // Friga pilot. Only an empty signal crosses Shopify's public event bus.
-  // The strict pixel answers in this tab, for this page and consent epoch.
-  var pixelPilot = trackingV2 && CONFIG.friga_pixel_bridge === true &&
+  // Only an empty signal crosses the public event bus. Session storage
+  // belongs to this origin and tab, namespaced by Shopify's permanent domain.
+  var permanentDomain = String(CONFIG.shop?.permanent_domain || shopDomain || "").trim().toLowerCase();
+  var bridgeHost = window.location.hostname.toLowerCase();
+  var sharedBridge = trackingV2 && CONFIG.shopify_pixel_bridge === true &&
+    /^[a-z0-9][a-z0-9-]{0,62}\.myshopify\.com$/.test(permanentDomain);
+  var legacyFriga = trackingV2 && CONFIG.friga_pixel_bridge === true &&
     /^(www\.)?friga\.com\.br$/i.test(window.location.hostname);
-  var bridgeKey = "__kora_friga_v1";
+  var pixelBridge = sharedBridge || legacyFriga;
+  var bridgeKey = sharedBridge ? "__kora_shopify_v1:" + permanentDomain : "__kora_friga_v1";
   var bridgeRequest = null;
 
+  function confirmedStore(saved) {
+    if (!isNonEmptyString(saved?.schema)) return false;
+    if (!sharedBridge) return saved.schema === "friga";
+    var host = bridgeHost.replace(/^www\./, "");
+    return isNonEmptyString(saved.domain_used) &&
+      saved.domain_used.toLowerCase().replace(/^www\./, "") === host &&
+      (!isNonEmptyString(CONFIG.tenant_slug) || CONFIG.tenant_slug.trim() === saved.schema);
+  }
+
   function clearPixelBridge() {
-    if (!pixelPilot) return;
+    if (!pixelBridge) return;
     bridgeRequest = null;
     shopifyClientId = null;
     try {
@@ -516,17 +530,20 @@
   }
 
   function requestPixel() {
-    if (!pixelPilot || !trackingAllowed() || !V2_SESSION_ID.test(userId) || !V2_SESSION_ID.test(sessionId)) return;
+    if (!pixelBridge || !trackingAllowed() || !V2_SESSION_ID.test(userId) || !V2_SESSION_ID.test(sessionId)) return;
     try {
       var cycle = JSON.parse(sessionStorage.getItem(bridgeKey + ":cycle") || "null");
       var now = Date.now();
-      if (!cycle || cycle.uid !== userId || cycle.sid !== sessionId ||
+      if (!cycle || !V2_SESSION_ID.test(cycle.id) || cycle.uid !== userId || cycle.sid !== sessionId ||
+          (sharedBridge && cycle.host !== bridgeHost) ||
           !(now >= cycle.at && now - cycle.at < 1800000)) {
         cycle = { uid: userId, sid: sessionId, at: now, id: generateUuid() };
+        if (sharedBridge) cycle.host = bridgeHost;
         sessionStorage.setItem(bridgeKey + ":cycle", JSON.stringify(cycle));
         sessionStorage.removeItem(bridgeKey + ":accepted");
       }
       bridgeRequest = { nonce: generateUuid(), cycle: cycle.id, at: now };
+      if (sharedBridge) bridgeRequest.host = bridgeHost;
       sessionStorage.setItem(bridgeKey, JSON.stringify(bridgeRequest));
       signalPixel();
     } catch (_e) { clearPixelBridge(); }
@@ -544,11 +561,14 @@
       if (!bridgeRequest || !trackingAllowed() ||
           localStorage.getItem(localStorageKeyUserId) !== userId ||
           sessionStorage.getItem(sessionStorageKeySessionId) !== sessionId) return null;
+      var current = JSON.parse(sessionStorage.getItem(bridgeKey));
+      if (current?.nonce !== bridgeRequest.nonce || current.cycle !== bridgeRequest.cycle) return null;
       var answer = JSON.parse(sessionStorage.getItem(bridgeKey + ":answer"));
       var cycle = JSON.parse(sessionStorage.getItem(bridgeKey + ":cycle"));
-      if (answer && cycle && cycle.uid === userId && cycle.sid === sessionId &&
+      if (answer && cycle && !cycle.closed && Date.now() >= cycle.at && cycle.uid === userId && cycle.sid === sessionId &&
+          (!sharedBridge || cycle.host === bridgeHost) &&
           cycle.id === bridgeRequest.cycle && Date.now() - cycle.at < 1800000 &&
-          answer.nonce === bridgeRequest.nonce && /^kf1\.[a-f0-9]{64}$/.test(answer.alias)) {
+          answer.nonce === bridgeRequest.nonce && typeof answer.alias === "string" && /^kf1\.[a-f0-9]{64}$/.test(answer.alias)) {
         return answer.alias;
       }
     } catch (_e) {}
@@ -556,7 +576,7 @@
   }
 
   function getShopifyClientId() {
-    if (pixelPilot) return pixelAlias();
+    if (pixelBridge) return pixelAlias();
     // cache em sessionStorage para não ficar lendo/parsing de cookies o tempo todo
     var cached = getCachedShopifyClientId();
     if (cached) return cached;
@@ -693,15 +713,15 @@
     var revision = permittedConsentRevision();
     if (!eventsUrl || revision === null) return;
 
-    // Refresh each event. Never retain a previous pilot answer across identity changes.
+    // Refresh each event. Never retain a previous pixel answer across identity changes.
     try {
       var latestClientId = getShopifyClientId();
-      if (pixelPilot || (latestClientId && latestClientId !== shopifyClientId)) {
+      if (pixelBridge || (latestClientId && latestClientId !== shopifyClientId)) {
         shopifyClientId = latestClientId;
       }
     } catch (_e) {}
 
-    if (pixelPilot) {
+    if (pixelBridge) {
       try {
         if (actionType !== "product_view") {
           // Preserve same-journey exit criteria. The legacy checkout marker
@@ -746,11 +766,11 @@
         body = recoveryVisitV2Body;
       }
       var sent = sendTrackingV2(body, 0, revision);
-      if (!pixelPilot || !payload.shopify_client_id) return sent;
+      if (!pixelBridge || actionType !== "product_view" || !payload.shopify_client_id) return sent;
       return Promise.resolve(sent).then(async function (response) {
         if (!response || !response.ok || !sameConsent(revision)) return;
         var saved = await response.json();
-        if (sameConsent(revision) && saved.schema === "friga" &&
+        if (sameConsent(revision) && confirmedStore(saved) &&
             saved.shopify_client_id === payload.shopify_client_id &&
             pixelAlias() === payload.shopify_client_id) {
           sessionStorage.setItem(bridgeKey + ":accepted", payload.shopify_client_id);

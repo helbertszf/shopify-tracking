@@ -18,7 +18,7 @@ function storage(initial = {}) {
   });
 }
 
-function boot({ url, pilot = false, uid = "returning.visitor", referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", rootShopDomain, locks, session = storage(),
+function boot({ url, pilot = false, bridge = false, permanent, tenant, uid = "returning.visitor", referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", rootShopDomain, locks, session = storage(),
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
@@ -32,8 +32,8 @@ function boot({ url, pilot = false, uid = "returning.visitor", referrer, provide
     addEventListener: (event, handler) => listeners.set(event, handler),
     XMLHttpRequest,
     __KORA_TRACKER_CONFIG__: {
-      friga_pixel_bridge: pilot, provider, tracking_version: themeVersion, backend_url: 'https://api.example',
-      events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: shopDomain },
+      friga_pixel_bridge: pilot, shopify_pixel_bridge: bridge, tenant_slug: tenant, provider, tracking_version: themeVersion, backend_url: 'https://api.example',
+      events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: shopDomain, permanent_domain: permanent, url: new URL(url).origin },
       shopify_cart_recovery: recovery, product,
     },
     location: new URL(url),
@@ -1052,28 +1052,106 @@ test('Friga pilot ignores retired cookies and cached aliases when pixel is missi
   assert.equal(session.getItem('__kora_friga_v1:accepted'), null);
 });
 
-// Point FRIGA_PIXEL at the installed Friga extension's src/index.js.
+const bridgeShop = 'friga.myshopify.com';
+const bridgeKey = '__kora_shopify_v1:' + bridgeShop;
+test('the bridge isolates stores and rejects stale, malformed and cross-session answers', async () => {
+  for (const invalid of ['nonce', 'session', 'shop', 'length', 'closed', 'expired', 'host']) {
+    const session = storage();
+    const page = boot({ url: pilotUrl, bridge: true, permanent: bridgeShop, uid: randomUUID(), product: pilotProduct, session });
+    const request = JSON.parse(session.getItem(bridgeKey));
+    const cycle = JSON.parse(session.getItem(bridgeKey + ':cycle'));
+    const key = invalid === 'shop' ? '__kora_shopify_v1:other.myshopify.com' : bridgeKey;
+    session.setItem(key + ':answer', JSON.stringify({
+      nonce: invalid === 'nonce' ? randomUUID() : request.nonce,
+      alias: 'kf1.' + 'a'.repeat(invalid === 'length' ? 63 : 64),
+    }));
+    if (invalid === 'session') session.setItem('_kora_sid', randomUUID());
+    if (invalid === 'host') cycle.host = 'other.example';
+    if (invalid === 'closed') cycle.closed = true;
+    if (invalid === 'expired') cycle.at -= 1800000;
+    session.setItem(bridgeKey + ':cycle', JSON.stringify(cycle));
+    page.runTimer(250);
+    for (let i = 0; i < 8; i++) page.runTimer(100);
+    await settle();
+    assert.equal(page.sent.map(JSON.parse).find(e => e.action_type === 'product_view').shopify_client_id, null);
+    assert.equal(session.getItem(bridgeKey + ':accepted'), null);
+  }
+});
+
+test('legacy Friga answers still work and the public signal contains no identifier', async () => {
+  const session = storage();
+  const key = '__kora_friga_v1';
+  const alias = 'kf1.' + 'a'.repeat(64);
+  const signals = [];
+  const page = boot({ url: pilotUrl, pilot: true, uid: randomUUID(), product: pilotProduct, session,
+    shopify: {
+      customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true },
+      analytics: { publish(name, data) { signals.push([name, JSON.stringify(data)]); } },
+    },
+    fetchOverride(path) {
+      if (path === 'https://api.example/events') return Promise.resolve({
+        status: 200, ok: true, json: async () => ({ schema: 'friga', shopify_client_id: alias }),
+      });
+    },
+  });
+  session.setItem(key + ':answer', JSON.stringify({ nonce: JSON.parse(session.getItem(key)).nonce, alias }));
+  page.runTimer(250);
+  await settle();
+  assert.deepEqual(signals, [['kora:visitor_ready', '{}']]);
+  assert.equal(session.getItem(key + ':accepted'), alias);
+});
+
+test('a delayed API acknowledgement cannot reopen a revoked, changed or superseded journey', async () => {
+  for (const change of ['consent', 'uid', 'sid', 'page', 'none']) {
+    const session = storage(), local = storage();
+    let allowed = true, resolve;
+    const response = new Promise(done => { resolve = done; });
+    const alias = 'kf1.' + 'a'.repeat(64);
+    const page = boot({
+      url: pilotUrl, bridge: true, permanent: bridgeShop, uid: randomUUID(), product: pilotProduct, session, local,
+      shopify: { customerPrivacy: { analyticsProcessingAllowed: () => allowed, marketingAllowed: () => true } },
+      fetchOverride(path, options) {
+        if (path === 'https://api.example/events' && JSON.parse(options.body).action_type === 'product_view') {
+          return Promise.resolve({ status: 200, ok: true, json: () => response });
+        }
+      },
+    });
+    session.setItem(bridgeKey + ':answer', JSON.stringify({ nonce: JSON.parse(session.getItem(bridgeKey)).nonce, alias }));
+    page.runTimer(250);
+    await settle();
+    if (change === 'consent') { allowed = false; page.listeners.get('visitorConsentCollected')(); }
+    if (change === 'uid') local.setItem('_kora_uid', randomUUID());
+    if (change === 'sid') session.setItem('_kora_sid', randomUUID());
+    if (change === 'page') session.setItem(bridgeKey, JSON.stringify({ nonce: randomUUID() }));
+    resolve({ domain_used: 'friga.com.br', schema: 'friga', shopify_client_id: alias });
+    await settle();
+    assert.equal(session.getItem(bridgeKey + ':accepted'), change === 'none' ? alias : null);
+  }
+});
+
+// Point FRIGA_PIXEL at the shared checkout extension's src/index.js.
 const integration = process.env.FRIGA_PIXEL ? test : test.skip;
-function journey({ consent = true, confirm = true, url = pilotUrl, late = false } = {}) {
+function journey({ consent = true, confirm = true, url = pilotUrl, late = false, permanent = bridgeShop, trackingVersion, tenant, schema = 'friga', domain = new URL(url).hostname } = {}) {
   const session = storage(), local = storage(), handlers = {}, sent = [], views = [];
   const id = randomUUID();
+  const storefrontActions = [];
   let change;
   const event = (clientId = id) => ({ clientId, context: { document: { location: { href: url } } },
     data: { checkout: { email: 'buyer@example.invalid' } } });
   const privacy = () => ({ marketingAllowed: consent, analyticsProcessingAllowed: true });
   const register = callback => callback({
-    settings: { backend_url: 'https://api.example', actions_path: '/events', pixel_path: '/contacts', shop_domain: 'friga.com.br' },
+    settings: { backend_url: 'https://api.example', actions_path: '/events', pixel_path: '/contacts', tracking_version: trackingVersion, shop_domain: permanent },
     analytics: { subscribe(name, cb) { handlers[name] = cb; } },
-    browser: { sessionStorage: session, localStorage: local }, init: { customerPrivacy: privacy() },
+    browser: { sessionStorage: session, localStorage: local }, init: { customerPrivacy: privacy(), data: { shop: { myshopifyDomain: permanent, storefrontUrl: new URL(url).origin } } },
     customerPrivacy: { subscribe(name, cb) { change = cb; } },
   });
   const path = process.env.FRIGA_PIXEL;
   const { sha256 } = require('node:module').createRequire(path)('js-sha256');
   runInNewContext(readFileSync(path, 'utf8').replace(/^import .*$/gm, ''), {
-    register, sha256, console: { log() {}, warn() {}, error(e) { throw Error(e); } },
+    register, sha256, URL, console: { log() {}, warn() {}, error(e) { throw Error(e); } },
     fetch: async (_, options) => { sent.push(JSON.parse(options.body)); return { ok: true }; },
   });
-  const page = boot({ url, product: pilotProduct, uid: randomUUID(), pilot: true, session, local,
+  const page = boot({ url, product: pilotProduct, uid: randomUUID(), bridge: true, tenant, permanent, session, local,
     shopify: {
       analytics: { publish: name => late ? undefined : handlers[name](event()) },
       customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => consent },
@@ -1081,13 +1159,14 @@ function journey({ consent = true, confirm = true, url = pilotUrl, late = false 
     fetchOverride(path, options) {
       if (path !== 'https://api.example/events') return;
       const body = JSON.parse(options.body);
+      storefrontActions.push(body);
       if (body.action_type === 'product_view') views.push(body);
       return Promise.resolve({ ok: true, status: 200, json: async () => ({
-        schema: 'friga', shopify_client_id: confirm ? body.shopify_client_id : null,
+        schema, domain_used: domain, shopify_client_id: confirm ? body.shopify_client_id : null,
       }) });
     },
   });
-  return { page, session, local, views, sent, id, emit: (name, client, data) => handlers[name]({ ...event(client), ...data }),
+  return { page, session, local, views, sent, id, storefrontActions, emit: (name, client, data) => handlers[name]({ ...event(client), ...data }),
     revoke: async () => { consent = false; page.listeners.get('visitorConsentCollected')(); await change({ customerPrivacy: privacy() }); } };
 }
 
@@ -1124,17 +1203,17 @@ integration('consent denial or withdrawal prevents pixel and tracker capture', a
     await j.emit('checkout_started');
     await j.emit('checkout_contact_info_submitted');
     assert.equal(j.views.length + j.sent.length, 0);
-    assert.equal(j.session.getItem('__kora_friga_v1:cycle'), null);
+    assert.equal(j.session.getItem(bridgeKey + ':cycle'), null);
   }
 });
 integration('unconfirmed view or another domain never authorizes a session alias', async () => {
-  for (const j of [journey({ confirm: false }), journey({ url: 'https://friga.com.br.example/products/bolsa' })]) {
+  for (const j of [journey({ confirm: false }), journey({ domain: 'friga.com.br.example' }), journey({ tenant: 'friga', schema: 'other' })]) {
     await settle();
     j.page.runTimer(250);
     await settle();
     await j.emit('checkout_started');
     assert.equal(j.sent[0].shopify_client_id, j.id);
-    assert.equal(j.session.getItem('__kora_friga_v1:accepted'), null);
+    assert.equal(j.session.getItem(bridgeKey + ':accepted'), null);
   }
 });
 
@@ -1150,7 +1229,45 @@ integration('checkout completion ends the journey even without an email and neve
     await j.emit('checkout_started');
     assert.equal(j.sent.length, email ? 1 : 0);
     if (email) assert.equal(j.sent[0].shopify_client_id, j.views[0].shopify_client_id);
-    assert.equal(j.session.getItem('__kora_friga_v1:accepted'), null);
-    assert.ok(JSON.parse(j.session.getItem('__kora_friga_v1:cycle')).closed);
+    assert.equal(j.session.getItem(bridgeKey + ':accepted'), null);
+    assert.ok(JSON.parse(j.session.getItem(bridgeKey + ':cycle')).closed);
+  }
+});
+
+integration('new and previously supported domains bind to the permanent store and only the pixel sends checkout', async () => {
+  for (const host of ['www.new-store.example', 'usevivazz.com', 'another.myshopify.com']) {
+    const permanent = 'another.myshopify.com';
+    const j = journey({ url: 'https://' + host + '/products/bolsa', permanent,
+      domain: host.replace(/^www\./, ''), schema: 'another' });
+    await settle();
+    j.page.runTimer(250);
+    await settle();
+    const alias = j.views[0].shopify_client_id;
+    assert.match(alias, /^kf1\.[a-f0-9]{64}$/);
+    assert.equal(j.session.getItem('__kora_shopify_v1:' + permanent + ':accepted'), alias);
+    assert.equal(j.session.getItem(bridgeKey + ':accepted'), null);
+    await j.page.window.fetch('/checkout');
+    await j.emit('checkout_started');
+    assert.deepEqual(j.sent.map(e => e.shopify_client_id), [alias]);
+    assert.ok(!j.storefrontActions.some(e => e.action_type === 'begin_checkout'));
+    j.session.setItem('_kora_sid', randomUUID());
+    await j.emit('checkout_contact_info_submitted');
+    assert.equal(j.sent.length, 1);
+  }
+});
+
+integration('keyed checkout preserves the native Shopify ID and deduplication token hash', async () => {
+  for (const trackingVersion of ['2', 'legacy_keyed']) {
+    const j = journey({ trackingVersion });
+    await settle();
+    j.page.runTimer(250);
+    await settle();
+    await j.emit('checkout_started', j.id, {
+      id: randomUUID(), timestamp: new Date().toISOString(), data: { checkout: { token: 'private-token' } },
+    });
+    assert.equal(j.sent.length, 1);
+    assert.equal(j.sent[0].shopify_client_id, j.id);
+    assert.match(j.sent[0].client_event_id, /^shopify_checkout_token_sha256:[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(j.sent).includes('private-token'));
   }
 });
