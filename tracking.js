@@ -751,6 +751,7 @@
 
     if (trackingV2 && actionType !== "begin_checkout") {
       payload.tracking_version = 2;
+      if (sharedBridge) payload.shopify_session_bridge = true;
       payload.platform = "shopify";
       payload.source = "shopify_app_embed";
       payload.shop_domain = window.location.hostname;

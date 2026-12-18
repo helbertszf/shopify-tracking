@@ -1271,3 +1271,14 @@ integration('keyed checkout preserves the native Shopify ID and deduplication to
     assert.ok(!JSON.stringify(j.sent).includes('private-token'));
   }
 });
+
+test('only the explicitly enabled Shopify bridge signals its storefront admission', async () => {
+  for (const bridge of [false, true]) {
+    const page = boot({url:pilotUrl, bridge, permanent:bridgeShop, uid:randomUUID(), product:pilotProduct});
+    await settle(); page.runTimer(250); if(bridge){ for(let n=0;n<8;n++)page.runTimer(100);}
+    await settle();
+    const events=page.sent.map(JSON.parse).filter(e=>e.tracking_version===2);
+    assert.ok(events.some(e=>e.action_type==='product_view'), JSON.stringify({bridge,events:page.sent.map(JSON.parse).map(e=>[e.action_type,e.tracking_version])}));
+    for(const event of events) assert.equal(event.shopify_session_bridge,bridge?true:undefined);
+  }
+});
