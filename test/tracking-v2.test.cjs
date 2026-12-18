@@ -18,7 +18,7 @@ function storage(initial = {}) {
   });
 }
 
-function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", rootShopDomain, locks, session = storage(),
+function boot({ url, pilot = false, uid = "returning.visitor", referrer, provider = 'shopify', themeVersion, recovery, product, shopDomain = "example.myshopify.com", rootShopDomain, locks, session = storage(),
   local = storage(), actionStatuses = [], claimEnabled = false, fetchOverride, XMLHttpRequest, historyAvailable = true, shopify = { customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => true } } }) {
   const sent = [];
   const requests = [];
@@ -32,7 +32,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, pro
     addEventListener: (event, handler) => listeners.set(event, handler),
     XMLHttpRequest,
     __KORA_TRACKER_CONFIG__: {
-      provider, tracking_version: themeVersion, backend_url: 'https://api.example',
+      friga_pixel_bridge: pilot, provider, tracking_version: themeVersion, backend_url: 'https://api.example',
       events_path: '/events', contact_link_claim_enabled: claimEnabled, shop: { domain: shopDomain },
       shopify_cart_recovery: recovery, product,
     },
@@ -65,7 +65,7 @@ function boot({ url, referrer, provider = 'shopify', themeVersion, recovery, pro
     window, URL, Blob, localStorage: local, sessionStorage: session,
     document: {
       readyState: 'complete', referrer,
-      cookie: '_kora_uid=returning.visitor; _shopify_y=original-alias',
+      cookie: '_kora_uid=' + uid + '; _shopify_y=original-alias',
       getElementById: id => id === 'kora-tracking-root' && rootShopDomain ? { dataset: { shopDomain: rootShopDomain } } : null,
       addEventListener: (event, handler) => listeners.set(event, handler),
     },
@@ -1037,3 +1037,104 @@ test('a stock-limited 422 from cart/add still refreshes the partially updated ca
   assert.equal(page.visits.some(event => event.action_type === 'add_to_cart'), false);
   assert.equal(page.snapshots[1].event.cart_snapshot.items[0].quantity, 2);
 });
+
+const pilotUrl = 'https://www.friga.com.br/products/bolsa';
+const pilotProduct = { id: 12, variant_id: 34, title: 'Bolsa' };
+test('Friga pilot ignores retired cookies and cached aliases when pixel is missing', async () => {
+  const session = storage({ __kora_shopify_client_id__: 'stale' });
+  const page = boot({ url: pilotUrl, pilot: true, uid: randomUUID(), product: pilotProduct, session });
+  page.runTimer(250);
+  for (let i = 0; i < 8; i++) page.runTimer(100);
+  await settle();
+  const views = page.sent.map(JSON.parse).filter(e => e.action_type === 'product_view');
+  assert.equal(views.length, 1);
+  assert.equal(views[0].shopify_client_id, null);
+  assert.equal(session.getItem('__kora_friga_v1:accepted'), null);
+});
+
+// Point FRIGA_PIXEL at the installed Friga extension's src/index.js.
+const integration = process.env.FRIGA_PIXEL ? test : test.skip;
+function journey({ consent = true, confirm = true, url = pilotUrl, late = false } = {}) {
+  const session = storage(), local = storage(), handlers = {}, sent = [], views = [];
+  const id = randomUUID();
+  let change;
+  const event = (clientId = id) => ({ clientId, context: { document: { location: { href: url } } },
+    data: { checkout: { email: 'buyer@example.invalid' } } });
+  const privacy = () => ({ marketingAllowed: consent, analyticsProcessingAllowed: true });
+  const register = callback => callback({
+    settings: { backend_url: 'https://api.example', actions_path: '/events', pixel_path: '/contacts', shop_domain: 'friga.com.br' },
+    analytics: { subscribe(name, cb) { handlers[name] = cb; } },
+    browser: { sessionStorage: session, localStorage: local }, init: { customerPrivacy: privacy() },
+    customerPrivacy: { subscribe(name, cb) { change = cb; } },
+  });
+  const path = process.env.FRIGA_PIXEL;
+  const { sha256 } = require('node:module').createRequire(path)('js-sha256');
+  runInNewContext(readFileSync(path, 'utf8').replace(/^import .*$/gm, ''), {
+    register, sha256, console: { log() {}, warn() {}, error(e) { throw Error(e); } },
+    fetch: async (_, options) => { sent.push(JSON.parse(options.body)); return { ok: true }; },
+  });
+  const page = boot({ url, product: pilotProduct, uid: randomUUID(), pilot: true, session, local,
+    shopify: {
+      analytics: { publish: name => late ? undefined : handlers[name](event()) },
+      customerPrivacy: { analyticsProcessingAllowed: () => true, marketingAllowed: () => consent },
+    },
+    fetchOverride(path, options) {
+      if (path !== 'https://api.example/events') return;
+      const body = JSON.parse(options.body);
+      if (body.action_type === 'product_view') views.push(body);
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({
+        schema: 'friga', shopify_client_id: confirm ? body.shopify_client_id : null,
+      }) });
+    },
+  });
+  return { page, session, local, views, sent, id, emit: (name, client) => handlers[name](event(client)),
+    revoke: async () => { consent = false; page.listeners.get('visitorConsentCollected')(); await change({ customerPrivacy: privacy() }); } };
+}
+
+integration('real pixel + tracker agree only after API confirmation, even when the pixel arrives late', async () => {
+  for (const late of [false, true]) {
+    const j = journey({ late });
+    await settle();
+    j.page.runTimer(250);
+    if (late) { await j.emit('page_viewed'); j.page.runTimer(100); }
+    await settle();
+    await j.page.window.fetch('/checkout');
+    await j.emit('checkout_started');
+    await j.emit('checkout_contact_info_submitted');
+    assert.equal(j.views.length, 1);
+    const alias = j.views[0].shopify_client_id;
+    assert.match(alias, /^kf1\.[a-f0-9]{64}$/);
+    assert.deepEqual(j.sent.map(e => e.shopify_client_id), [alias, alias]);
+    assert.equal(j.sent[0].action_type, 'begin_checkout');
+    assert.equal(j.sent[1].email, 'buyer@example.invalid');
+    assert.equal(j.sent[1].user_id, undefined);
+    assert.equal(JSON.stringify(j.views).includes(j.id), false);
+    await j.emit('checkout_contact_info_submitted', randomUUID());
+    j.local.setItem('_kora_uid', randomUUID());
+    await j.emit('checkout_contact_info_submitted');
+    assert.equal(j.sent.length, 2);
+  }
+});
+integration('consent denial or withdrawal prevents pixel and tracker capture', async () => {
+  for (const consent of [false, true]) {
+    const j = journey({ consent });
+    await settle();
+    if (consent) { await j.revoke(); j.page.runTimer(250); }
+    await j.emit('page_viewed');
+    await j.emit('checkout_started');
+    await j.emit('checkout_contact_info_submitted');
+    assert.equal(j.views.length + j.sent.length, 0);
+    assert.equal(j.session.getItem('__kora_friga_v1:cycle'), null);
+  }
+});
+integration('unconfirmed view or another domain never authorizes a session alias', async () => {
+  for (const j of [journey({ confirm: false }), journey({ url: 'https://friga.com.br.example/products/bolsa' })]) {
+    await settle();
+    j.page.runTimer(250);
+    await settle();
+    await j.emit('checkout_started');
+    assert.equal(j.sent[0].shopify_client_id, j.id);
+    assert.equal(j.session.getItem('__kora_friga_v1:accepted'), null);
+  }
+});
+

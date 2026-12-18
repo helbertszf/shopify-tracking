@@ -79,6 +79,7 @@
     if (!trackingAllowed()) {
       if (previouslyAllowed) {
         consentRevision++;
+        tracker?.clearPixelBridge();
         tracker?.resetCartRecovery();
       }
       previouslyAllowed = false;
@@ -495,7 +496,67 @@
     } catch (_e) {}
   }
 
+
+  // Friga pilot. Only an empty signal crosses Shopify's public event bus.
+  // The strict pixel answers in this tab, for this page and consent epoch.
+  var pixelPilot = trackingV2 && CONFIG.friga_pixel_bridge === true &&
+    /^(www\.)?friga\.com\.br$/i.test(window.location.hostname);
+  var bridgeKey = "__kora_friga_v1";
+  var bridgeRequest = null;
+
+  function clearPixelBridge() {
+    if (!pixelPilot) return;
+    bridgeRequest = null;
+    shopifyClientId = null;
+    try {
+      ["", ":answer", ":cycle", ":accepted"].forEach(function (suffix) {
+        sessionStorage.removeItem(bridgeKey + suffix);
+      });
+    } catch (_e) {}
+  }
+
+  function requestPixel() {
+    if (!pixelPilot || !trackingAllowed() || !V2_SESSION_ID.test(userId) || !V2_SESSION_ID.test(sessionId)) return;
+    try {
+      var cycle = JSON.parse(sessionStorage.getItem(bridgeKey + ":cycle") || "null");
+      var now = Date.now();
+      if (!cycle || cycle.uid !== userId || cycle.sid !== sessionId ||
+          !(now >= cycle.at && now - cycle.at < 1800000)) {
+        cycle = { uid: userId, sid: sessionId, at: now, id: generateUuid() };
+        sessionStorage.setItem(bridgeKey + ":cycle", JSON.stringify(cycle));
+        sessionStorage.removeItem(bridgeKey + ":accepted");
+      }
+      bridgeRequest = { nonce: generateUuid(), cycle: cycle.id, at: now };
+      sessionStorage.setItem(bridgeKey, JSON.stringify(bridgeRequest));
+      signalPixel();
+    } catch (_e) { clearPixelBridge(); }
+  }
+
+  function signalPixel() {
+    try {
+      var published = window.Shopify.analytics.publish("kora:visitor_ready", {});
+      if (published && published.catch) published.catch(function () {});
+    } catch (_e) {}
+  }
+
+  function pixelAlias() {
+    try {
+      if (!bridgeRequest || !trackingAllowed() ||
+          localStorage.getItem(localStorageKeyUserId) !== userId ||
+          sessionStorage.getItem(sessionStorageKeySessionId) !== sessionId) return null;
+      var answer = JSON.parse(sessionStorage.getItem(bridgeKey + ":answer"));
+      var cycle = JSON.parse(sessionStorage.getItem(bridgeKey + ":cycle"));
+      if (answer && cycle && cycle.uid === userId && cycle.sid === sessionId &&
+          cycle.id === bridgeRequest.cycle && Date.now() - cycle.at < 1800000 &&
+          answer.nonce === bridgeRequest.nonce && /^kf1\.[a-f0-9]{64}$/.test(answer.alias)) {
+        return answer.alias;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
   function getShopifyClientId() {
+    if (pixelPilot) return pixelAlias();
     // cache em sessionStorage para não ficar lendo/parsing de cookies o tempo todo
     var cached = getCachedShopifyClientId();
     if (cached) return cached;
@@ -632,15 +693,25 @@
     var revision = permittedConsentRevision();
     if (!eventsUrl || revision === null) return;
 
-    // atualiza o clientId antes de cada envio (se o cookie aparecer depois)
-    // sem isso, em alguns cenários ele poderia ser null na primeira página.
+    // Refresh each event. Never retain a previous pilot answer across identity changes.
     try {
       var latestClientId = getShopifyClientId();
-      if (latestClientId && latestClientId !== shopifyClientId) {
+      if (pixelPilot || (latestClientId && latestClientId !== shopifyClientId)) {
         shopifyClientId = latestClientId;
       }
     } catch (_e) {}
 
+    if (pixelPilot) {
+      try {
+        if (actionType !== "product_view") {
+          // Preserve same-journey exit criteria. The legacy checkout marker
+          // and pixel share the server's existing checkout deduplication.
+          var accepted = sessionStorage.getItem(bridgeKey + ":accepted");
+          if (!bridgeRequest || (actionType !== "add_to_cart" && actionType !== "begin_checkout") ||
+              accepted !== shopifyClientId) shopifyClientId = null;
+        }
+      } catch (_e) { shopifyClientId = null; }
+    }
     var payload = buildBasePayload();
     payload.action_type = actionType;
 
@@ -674,7 +745,17 @@
         if (!recoveryVisitV2Body) recoveryVisitV2Body = body;
         body = recoveryVisitV2Body;
       }
-      return sendTrackingV2(body, 0, revision);
+      var sent = sendTrackingV2(body, 0, revision);
+      if (!pixelPilot || !payload.shopify_client_id) return sent;
+      return Promise.resolve(sent).then(async function (response) {
+        if (!response || !response.ok || !sameConsent(revision)) return;
+        var saved = await response.json();
+        if (sameConsent(revision) && saved.schema === "friga" &&
+            saved.shopify_client_id === payload.shopify_client_id &&
+            pixelAlias() === payload.shopify_client_id) {
+          sessionStorage.setItem(bridgeKey + ":accepted", payload.shopify_client_id);
+        }
+      }).catch(function () {});
     }
 
     if (trackingV2) {
@@ -2045,6 +2126,7 @@
     var revision = permittedConsentRevision();
     if (revision === null) return;
 
+    requestPixel();
     claimContactLinkIdentity();
     if (cartRecoveryEnabled) {
       queueCartSnapshot();
@@ -2053,7 +2135,17 @@
       sendViewCartOnceIfCartPage();
     }
     setTimeout(function () {
-      if (sameConsent(revision)) sendProductViewIfPossible();
+      if (!sameConsent(revision)) return;
+      if (!bridgeRequest || pixelAlias() || !isLikelyProductPage()) return sendProductViewIfPossible();
+      // Give a late pixel a bounded chance, then keep the anonymous view.
+      signalPixel();
+      var tries = 0;
+      function flush() {
+        if (!sameConsent(revision)) return;
+        if (pixelAlias() || ++tries >= 8) return sendProductViewIfPossible();
+        setTimeout(flush, 100);
+      }
+      setTimeout(flush, 100);
     }, 250);
   }
 
@@ -2092,5 +2184,5 @@
     init();
   }
 
-  return { sendInitialEvents: sendInitialEvents, resetCartRecovery: resetCartRecovery };
+  return { clearPixelBridge: clearPixelBridge, sendInitialEvents: sendInitialEvents, resetCartRecovery: resetCartRecovery };
 });
