@@ -1087,7 +1087,7 @@ function journey({ consent = true, confirm = true, url = pilotUrl, late = false 
       }) });
     },
   });
-  return { page, session, local, views, sent, id, emit: (name, client) => handlers[name](event(client)),
+  return { page, session, local, views, sent, id, emit: (name, client, data) => handlers[name]({ ...event(client), ...data }),
     revoke: async () => { consent = false; page.listeners.get('visitorConsentCollected')(); await change({ customerPrivacy: privacy() }); } };
 }
 
@@ -1138,3 +1138,19 @@ integration('unconfirmed view or another domain never authorizes a session alias
   }
 });
 
+
+integration('checkout completion ends the journey even without an email and never falls back on repetition', async () => {
+  for (const email of [true, false]) {
+    const j = journey();
+    await settle();
+    j.page.runTimer(250);
+    await settle();
+    await j.emit('checkout_completed', j.id, email ? {} : { data: { checkout: {} } });
+    await j.emit('checkout_completed');
+    await j.emit('checkout_started');
+    assert.equal(j.sent.length, email ? 1 : 0);
+    if (email) assert.equal(j.sent[0].shopify_client_id, j.views[0].shopify_client_id);
+    assert.equal(j.session.getItem('__kora_friga_v1:accepted'), null);
+    assert.ok(JSON.parse(j.session.getItem('__kora_friga_v1:cycle')).closed);
+  }
+});
